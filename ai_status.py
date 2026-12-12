@@ -84,13 +84,20 @@ def parse_time(v):
     return None
 
 
+PID_MAX = 2 ** 31 - 1                       # pid_t 范围；再大 os.kill 会 OverflowError
+
+
 def pid_alive(pid):
+    if not isinstance(pid, int) or isinstance(pid, bool) or not 1 <= pid <= PID_MAX:
+        return False
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
         return False
     except (PermissionError, OSError):
         return True
+    except OverflowError:
+        return False
     return True
 
 
@@ -127,9 +134,14 @@ def read_record(path, dir_fd=None):
     if not isinstance(data, dict):
         return None
     pid = data.get("workerPid")
-    pid = pid if isinstance(pid, int) and not isinstance(pid, bool) and pid > 0 else None
+    pid = pid if isinstance(pid, int) and not isinstance(pid, bool) and 1 <= pid <= PID_MAX else None
     ttl = data.get("ttl")
-    ttl = float(ttl) if isinstance(ttl, (int, float)) and not isinstance(ttl, bool) and ttl > 0 else None
+    try:
+        ttl = float(ttl) if isinstance(ttl, (int, float)) and not isinstance(ttl, bool) and ttl > 0 else None
+    except OverflowError:                        # 超大整数 ttl
+        ttl = None
+    if ttl is not None and (ttl != ttl or ttl == float("inf")):   # NaN / 无穷大不算 ttl
+        ttl = None
     return {"kind": kind_of(data.get("state")), "started": parse_time(data.get("startedAt")),
             "ended": parse_time(data.get("endedAt")), "updated": parse_time(data.get("updatedAt")),
             "pid": pid, "ttl": ttl, "mtime": st.st_mtime}
@@ -174,45 +186,54 @@ class AIStatus:
         busy = confirm = 0
         events, kinds = [], {}
         for mtime_ns, size, p in self._entries(now):
-            c = self._cache.get(p)
-            if c and c[0] == mtime_ns and c[1] == size:
-                rec = c[2]
-            else:
-                rec = read_record(p)
-            kinds[p] = (mtime_ns, size, rec)
-            k = rec["kind"] if rec else None
-            prev = self._kinds.get(p)
-            self._kinds[p] = k
-            if not k:
+            try:                                     # 单条记录出任何错都只跳过它，不连累别的任务
+                b, c, ev = self._one(p, mtime_ns, size, now, kinds, listing)
+            except Exception:
+                kinds[p] = (mtime_ns, size, None)
+                self._kinds[p] = None
                 continue
-            if listing is not None:
-                listing.append((p, k))
-            touched = rec["updated"] or rec["mtime"]
-            if k == "busy":
-                busy += self._busy_live(rec, now)
-                continue
-            if k == "confirm":
-                if now - touched > (rec["ttl"] or DEFAULT_TTL):
-                    continue
-                confirm += 1
-                stamp = touched
-            else:
-                stamp = rec["ended"] or touched
-            # 只在"变成"这个状态时提示一次；启动时已有的、结束太久的都不提示
-            if k != prev and self._baseline and now - stamp <= FRESH_S:
-                events.append(k)
+            busy += b
+            confirm += c
+            events += ev
         self._cache = kinds
         self._kinds = {p: v for p, v in self._kinds.items() if p in kinds}
         self._baseline = True
         return busy, confirm, events
 
+    def _one(self, p, mtime_ns, size, now, kinds, listing):
+        """一条状态文件：返回 (算不算在跑 0/1, 算不算等确认 0/1, 新事件列表)。"""
+        c = self._cache.get(p)
+        if c and c[0] == mtime_ns and c[1] == size:
+            rec = c[2]
+        else:
+            rec = read_record(p)
+        kinds[p] = (mtime_ns, size, rec)
+        k = rec["kind"] if rec else None
+        prev = self._kinds.get(p)
+        self._kinds[p] = k
+        if not k:
+            return 0, 0, []
+        if listing is not None:
+            listing.append((p, k))
+        touched = rec["updated"] or rec["mtime"]
+        if k == "busy":
+            return int(bool(self._busy_live(rec, now))), 0, []
+        if k == "confirm":
+            if now - touched > (rec["ttl"] or DEFAULT_TTL):
+                return 0, 0, []
+            stamp = touched
+        else:
+            stamp = rec["ended"] or touched
+        # 只在"变成"这个状态时提示一次；启动时已有的、结束太久的都不提示
+        ev = [k] if k != prev and self._baseline and now - stamp <= FRESH_S else []
+        return 0, int(k == "confirm"), ev
+
     def _busy_live(self, rec, now):
         if rec["pid"] is not None:
             if not self.alive(rec["pid"]):           # 进程没了 = 过期的"在跑"，不显示
                 return False
-            if rec["ttl"] is None:                   # 只有 pid（ai-team 任务）：进程在就算在跑
-                return True
-        # 写了 ttl 的：pid 活着也得按时刷新（防 pid 被复用后一直转圈）；两样都没有按 6 小时算
+        # 写了 ttl 的：pid 活着也得按时刷新；只有 pid（ai-team 任务）的进程在也最多算 6 小时，
+        # 防旧记录的 pid 被系统复用后一直转圈；两样都没有也按 6 小时算
         touched = rec["updated"] or rec["mtime"]
         return now - touched <= (rec["ttl"] or BUSY_MAX_AGE)
 
@@ -220,9 +241,11 @@ class AIStatus:
 class AIWatcher:
     """后台线程每 2 秒扫一次，render 里只取结果，不做文件 IO，不卡推屏。"""
 
-    def __init__(self, roots=(), every=SCAN_EVERY, status=None, start=True):
+    def __init__(self, roots=(), every=SCAN_EVERY, status=None, start=True, log=None):
         self.status = status or AIStatus(roots)
         self.every = every
+        self.log = log                               # 可选：扫描出错时记一笔（同样的错只记一次）
+        self._last_err = None
         self._lock = threading.Lock()
         self._busy = self._confirm = 0
         self._events = []
@@ -233,8 +256,18 @@ class AIWatcher:
     def poll(self):
         try:
             busy, confirm, events = self.status.scan()
-        except Exception:
+        except Exception as e:
+            with self._lock:                         # 扫不了就当没有：不把旧计数一直挂在屏幕上
+                self._busy = self._confirm = 0
+            msg = f"{type(e).__name__}: {e}"
+            if self.log is not None and msg != self._last_err:
+                try:
+                    self.log(f"AI 状态扫描出错（已清零）：{msg}")
+                except Exception:
+                    pass
+            self._last_err = msg
             return
+        self._last_err = None
         with self._lock:
             self._busy, self._confirm = busy, confirm
             self._events = (self._events + events)[-8:]

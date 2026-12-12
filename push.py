@@ -11,6 +11,7 @@ import asyncio
 import json
 import os
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -62,12 +63,24 @@ def seq_wrap_mode():
 
 
 def set_seq_wrap_mode(mode, why=""):
+    """同目录唯一临时文件 + os.replace 原子写：写一半断电 / 被杀也不会留下半截 JSON；失败删临时文件。"""
+    text = json.dumps({"wrap": mode, "why": why, "time": time.strftime("%Y-%m-%d %H:%M:%S")},
+                      ensure_ascii=False, indent=2)
+    tmp = None
     try:
-        SEQ_STATE.write_text(json.dumps({"wrap": mode, "why": why,
-                                         "time": time.strftime("%Y-%m-%d %H:%M:%S")},
-                                        ensure_ascii=False, indent=2), encoding="utf-8")
+        fd, tmp = tempfile.mkstemp(dir=SEQ_STATE.parent, prefix=f".{SEQ_STATE.name}.", suffix=".tmp")
+        with os.fdopen(fd, "w", encoding="utf-8") as fp:
+            fp.write(text)
+        os.replace(tmp, SEQ_STATE)
+        tmp = None
     except OSError:
         pass
+    finally:
+        if tmp is not None:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
 
 
 def _install_seq_guard():
@@ -97,18 +110,24 @@ _install_seq_guard()
 
 
 async def push_frame(client, fr, fast=True):
-    """律动用：推一帧，等最后一个分包确认才返回（需 client._use_write_with_response = True）。
+    """推一帧，所有推图都走这里，等最后一个分包确认才返回。
     fast：前面的分包不等确认，只有最后一包等——同一特征的写入按顺序发出，最后一包确认了
-    说明前面都发完了，队列不会越积越多，每帧比每包都等快不少。fast=False 退回每包都等。"""
-    if not fast:
-        await client.static_image(fr)
+    说明前面都发完了，队列不会越积越多，每帧比每包都等快不少。fast=False 每包都等确认。
+    分包没有独立序号：写失败时设备可能已经收到了这一包，重发会把帧缓冲拼坏。库里的 static_image()
+    会对 BleakError 重发单个分包，所以这里自己切分、直接写，不重发，失败直接往上抛，
+    由调用方丢掉这半帧、按断线重连 / 下一帧恢复。"""
+    ble = getattr(client, "_ble", None)
+    if ble is None or not hasattr(client, "session"):
+        if fast:
+            raise RuntimeError("not connected")  # 和库一致：没连上按蓝牙断线处理
+        await client.static_image(fr)          # 只有不带 _ble 的极简替身会走到这里
         return
     from divoom_protocol import commands
     from divoom_protocol.client import CHUNK_SIZE, WRITE_CHAR_UUID
     pkts = commands.static_image(client.session, list(fr))
     chunks = [p[i:i + CHUNK_SIZE] for p in pkts for i in range(0, len(p), CHUNK_SIZE)]
     for i, ch in enumerate(chunks):
-        await client._ble.write_gatt_char(WRITE_CHAR_UUID, ch, response=(i == len(chunks) - 1))
+        await ble.write_gatt_char(WRITE_CHAR_UUID, ch, response=(not fast or i == len(chunks) - 1))
 
 # ---------- 内置图案 ----------
 _HEART = [
@@ -234,15 +253,16 @@ def save_preview(pixels, out: Path, scale=20):
     im.resize((N * scale, N * scale), Image.NEAREST).save(out)
 
 
-async def push(pixels, brightness):
+async def push(pixels, brightness, timeout=15.0):
+    """单次推图：每个分包都等设备确认、不重发分包（不再盲等 0.5 秒），整张图 timeout 秒内推不完抛 TimeoutError。"""
     from divoom_protocol import DivoomClient
     async with DivoomClient() as c:
         await c.connect(require_address())
         await c.init_session()
+        c._use_write_with_response = True
         if brightness is not None:
             await c.set_brightness(brightness)
-        await c.static_image(pixels)
-        await asyncio.sleep(0.5)  # 给最后几个分包留时间
+        await asyncio.wait_for(push_frame(c, pixels, fast=False), timeout)
     print("已推送到屏幕")
 
 

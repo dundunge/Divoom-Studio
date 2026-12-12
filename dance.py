@@ -28,7 +28,7 @@ import numpy as np
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
-from push import require_address  # noqa: E402
+from push import push_frame, require_address  # noqa: E402
 from stage import Choreo  # noqa: E402
 from panel_hooks import Hooks  # noqa: E402  面板状态 / 预览 / 音量（DIVOOM_PANEL=1 才输出）
 
@@ -36,6 +36,8 @@ SR = 16000          # audiotap 输出采样率
 HOP = 512           # 每次分析 32 ms
 FRAME_S = 0.18      # 实测每帧约 180 ms（约 5.6 fps）
 LEAD = 0.15         # 从开始推一帧到屏幕亮出来大约多久（节拍预测用它提前起跳）
+PENDING_MAX = 32    # 待显示的分析结果最多留这么多（约 1 秒）：推屏卡住时不无界增长
+DELAY_MAX = 0.8     # --delay / control.json 的 delay 上限：再大待显示队列装不下
 
 
 # ====================== 音频分析 ======================
@@ -212,7 +214,7 @@ class Merger:
 class State:
     def __init__(self):
         self.lock = threading.Lock()
-        self.pending = collections.deque()   # (显示时刻, 特征)
+        self.pending = collections.deque(maxlen=PENDING_MAX)   # (显示时刻, 特征)；推屏卡住时丢最旧的
         self.alive = True
         self.ready = False                   # 屏幕连上之前不记录
         self.delay = 0.0
@@ -241,10 +243,61 @@ def read_control(last_mtime):
         import json
         with open(CONTROL, encoding="utf-8") as fp:
             data = json.load(fp)
-        return {**DEFAULT_CTL, **data}, m
     except (OSError, ValueError) as e:
         print(f"control.json 读不了：{e}", flush=True)
         return None, m
+    if not isinstance(data, dict):
+        print("control.json 不是 JSON 对象，忽略", flush=True)
+        return None, m
+    return {**DEFAULT_CTL, **data}, m
+
+
+def _num(ctl, key, lo, hi, cur):
+    """control.json 里的一个数字字段：合法就钳到 [lo, hi]，不合法提示后保持 cur。"""
+    v = ctl.get(key)
+    try:
+        if isinstance(v, bool):
+            raise TypeError
+        x = float(v)
+        if x != x or x in (float("inf"), float("-inf")):
+            raise ValueError
+    except (TypeError, ValueError, OverflowError):     # OverflowError：超大整数（如 1e400 写成整数）
+        print(f"control.json：{key} 不是数字（{str(v)[:40]!r}），忽略", flush=True)
+        return cur
+    return max(lo, min(hi, x))
+
+
+def _flag(v, cur):
+    """pause：只认 true/false（或字符串 "true"/"false"），别的提示后保持 cur（"false" 不能当成真）。"""
+    if isinstance(v, bool):
+        return v
+    if isinstance(v, str) and v.strip().lower() in ("true", "false"):
+        return v.strip().lower() == "true"
+    print(f"control.json：pause 只能是 true / false（收到 {str(v)[:40]!r}），忽略", flush=True)
+    return cur
+
+
+def clamp_delay(delay):
+    """--delay 限在 0~DELAY_MAX 秒：再大待显示队列装不下，鼓点会被挤掉。超范围截断并提示。"""
+    out = max(0.0, min(DELAY_MAX, delay))
+    if out != delay:
+        print(f"--delay {delay} 超出 0~{DELAY_MAX} 秒，按 {out} 秒算", flush=True)
+    return out
+
+
+def apply_control(state, choreo, ctl, paused=False):
+    """把 control.json 应用到状态上；坏字段逐项忽略，不让推屏循环崩。
+    paused = 当前是否暂停（pause 字段不合法时保持它）。返回 (要设的亮度 或 None, 是否暂停)。"""
+    if ctl.get("pet") in ("eyes", "fox", "block"):
+        choreo.pet = ctl["pet"]
+    state.sens = _num(ctl, "sens", 0.2, 5.0, state.sens)
+    state.delay = _num(ctl, "delay", 0.0, DELAY_MAX, state.delay)
+    state.lead = _num({"lead": ctl.get("lead", LEAD)}, "lead", 0.0, 1.0, state.lead)
+    bright = None
+    if ctl.get("brightness") is not None:
+        b = _num(ctl, "brightness", 0, 100, None)
+        bright = None if b is None else int(b)
+    return bright, _flag(ctl.get("pause", False), paused)
 
 
 def audio_thread(state):
@@ -328,19 +381,14 @@ async def display_loop(state, stats, pet, addr):
                 next_ctl = now + 1.0
                 ctl, ctl_mtime = read_control(ctl_mtime)
                 if ctl:
-                    if ctl["pet"] in ("eyes", "fox", "block"):
-                        choreo.pet = ctl["pet"]
-                    state.sens = float(ctl["sens"])
-                    state.delay = max(0.0, float(ctl["delay"]))
-                    state.lead = float(ctl.get("lead", LEAD))
-                    if ctl["brightness"] is not None:
-                        await c.set_brightness(int(ctl["brightness"]))
-                    paused = bool(ctl["pause"])
+                    bright, paused = apply_control(state, choreo, ctl, paused)
+                    if bright is not None:
+                        await c.set_brightness(bright)
                     print(f"切换：角色 {choreo.pet}，灵敏度 {state.sens}，延迟 {state.delay}s，"
-                          f"亮度 {ctl['brightness']}，{'暂停' if paused else '运行'}", flush=True)
+                          f"亮度 {bright}，{'暂停' if paused else '运行'}", flush=True)
                     state.hooks.status("paused" if paused else "connected")
                     if paused:
-                        await c.static_image([(0, 0, 0)] * 256)
+                        await push_frame(c, [(0, 0, 0)] * 256, fast=False)
             if paused:
                 with state.lock:
                     state.pending.clear()
@@ -354,7 +402,7 @@ async def display_loop(state, stats, pet, addr):
                 stats["beats"] += 1
             frame = choreo.step(now, f)
             t1 = time.monotonic()
-            await c.static_image(frame)     # 每帧约 180 ms，自然限速
+            await push_frame(c, frame, fast=False)   # 每包等确认、不重发分包；每帧约 180 ms，自然限速
             state.hooks.sent(frame, (time.monotonic() - t1) * 1000)
             stats["frames"] += 1
 
@@ -369,7 +417,7 @@ def run(delay, pet):
     signal.signal(signal.SIGTERM, _term)
     state = State()
     stats = {"frames": 0, "beats": 0, "t0": None}
-    state.delay = delay
+    state.delay = clamp_delay(delay)
     state.proc = subprocess.Popen([os.path.join(HERE, "audiotap", "audiotap")], stdout=subprocess.PIPE)
     th = threading.Thread(target=audio_thread, args=(state,), daemon=True)
     th.start()
@@ -505,7 +553,8 @@ def selftest():
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(description="小宠物跟着电脑声音跳舞")
     ap.add_argument("--delay", type=float, default=0.0,
-                    help="画面额外延后秒数，默认 0（推一帧本身约 0.18 秒，已大致抵消蓝牙音频延迟）")
+                    help=f"画面额外延后秒数，范围 0~{DELAY_MAX}（超出按边界截断），默认 0"
+                         "（推一帧本身约 0.18 秒，已大致抵消蓝牙音频延迟）")
     ap.add_argument("--demo", action="store_true", help="用合成音乐生成预览 demo.gif，不连音箱")
     ap.add_argument("--pet", choices=["eyes", "fox", "block"], default="eyes",
                     help="角色：eyes 全屏大眼睛（默认）/ fox 开源小狐狸（CC0 by HDST）/ block 橙色方块")

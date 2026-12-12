@@ -102,14 +102,24 @@ class ScanTest(unittest.TestCase):
         self.assertEqual(s.scan()[:2], (1, 0))
 
     def test_pid_and_ttl_combined(self):
-        """pid 活着但写了 ttl 且过期 → 不算在跑；pid 没了即使 ttl 没过也不算；只有 pid 不写 ttl 仍算在跑。"""
+        """pid 活着但写了 ttl 且过期 → 不算在跑；pid 没了即使 ttl 没过也不算；只有 pid 不写 ttl：
+        6 小时内算在跑，超过 6 小时没更新不算（防旧 pid 被系统复用后一直转圈）。"""
         s = self.st()
         self.alive[9] = True
         self.job("p1", state="running", workerPid=9, updatedAt=iso(self.wall.t - 100), ttl=60)
         self.job("p2", state="running", workerPid=9, updatedAt=iso(self.wall.t - 10), ttl=60)
         self.job("p3", state="running", workerPid=8, updatedAt=iso(self.wall.t - 10), ttl=60)
         self.job("p4", state="running", workerPid=9, updatedAt=iso(self.wall.t - 7 * 3600))
-        self.assertEqual(s.scan()[:2], (2, 0))                   # p2 + p4
+        self.job("p5", state="running", workerPid=9, updatedAt=iso(self.wall.t - 5 * 3600))
+        self.assertEqual(s.scan()[:2], (2, 0))                   # p2 + p5
+
+    def test_reused_pid_without_ttl_expires_after_6h(self):
+        s = self.st()
+        self.alive[9] = True
+        self.job("old", state="running", workerPid=9, updatedAt=iso(self.wall.t - ai_status.BUSY_MAX_AGE - 60))
+        self.assertEqual(s.scan()[0], 0)
+        self.job("old", state="running", workerPid=9, updatedAt=iso(self.wall.t - 60))
+        self.assertEqual(s.scan()[0], 1)
 
     def test_bad_files_ignored(self):
         s = self.st()
@@ -171,6 +181,56 @@ class ScanTest(unittest.TestCase):
         w.poll()
         self.assertEqual(w.take(), (0, 0, ["success"]))
         self.assertEqual(w.take(), (0, 0, []))
+        w.close()
+
+    def test_out_of_range_pid_coexists_with_good_jobs(self):
+        """workerPid 超出 pid 范围（会让 os.kill 溢出）只影响它自己，其他任务照常计数。"""
+        s = AIStatus([self.root], wall=self.wall, defaults=False)      # 用真的 pid_alive；不扫真实目录
+        self.job("huge", state="running", workerPid=2 ** 63, updatedAt=iso(self.wall.t))
+        self.job("neg", state="running", workerPid=-5, updatedAt=iso(self.wall.t))
+        self.job("ttl", state="running", ttl=10 ** 400, updatedAt=iso(self.wall.t))
+        self.job("good", state="running", workerPid=os.getpid(), updatedAt=iso(self.wall.t))
+        self.job("ask", state="waiting", updatedAt=iso(self.wall.t))
+        busy, confirm, _ = s.scan()
+        self.assertEqual(confirm, 1)
+        self.assertEqual(busy, 4)                                      # 坏 pid 当没 pid、按时间算；都不崩
+        self.assertFalse(ai_status.pid_alive(2 ** 63))
+        self.assertFalse(ai_status.pid_alive(0))
+        self.assertIsNone(ai_status.read_record(os.path.join(self.root, "huge", "status.json"))["pid"])
+
+    def test_one_bad_record_does_not_zero_others(self):
+        s = self.st()
+        self.alive[9] = True
+        self.job("good", state="running", workerPid=9, updatedAt=iso(self.wall.t))
+        self.job("bad", state="running", workerPid=9, updatedAt=iso(self.wall.t))
+        real = s._busy_live
+
+        def picky(rec, now):
+            if rec["mtime"] == os.stat(os.path.join(self.root, "bad", "status.json")).st_mtime:
+                raise OverflowError("坏记录")
+            return real(rec, now)
+        s._busy_live = picky
+        self.assertEqual(s.scan()[0], 1)
+
+    def test_watcher_scan_error_clears_counts(self):
+        """scan() 抛异常：计数清零（不把旧的在跑 / 等确认一直挂在屏幕上），不崩，同样的错只记一次。"""
+        st = self.st()
+        self.alive[9] = True
+        self.job("b", state="running", workerPid=9, updatedAt=iso(self.wall.t))
+        logs = []
+        w = AIWatcher(status=st, start=False, log=logs.append)
+        w.poll()
+        self.assertEqual(w.take()[:2], (1, 0))
+
+        def boom(*a, **k):
+            raise OSError("目录被删了")
+        st.scan = boom
+        w.poll()
+        w.poll()
+        self.assertEqual(w.take()[:2], (0, 0))
+        self.assertEqual(len(logs), 1)
+        self.assertIn("目录被删了", logs[0])
+        AIWatcher(status=st, start=False).poll()                   # 不给 log 也不崩
         w.close()
 
     def test_scan_cost(self):

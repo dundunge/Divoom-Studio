@@ -4,6 +4,7 @@ import argparse
 import asyncio
 import collections
 import threading
+import time
 
 import numpy as np
 
@@ -40,6 +41,11 @@ class StopFlag:
         self._ev = asyncio.Event()
         self.loop = None
         self.reason, self.code = None, 0
+        self.requested_at = None                  # 第一次置位的 monotonic 时刻：收尾总预算从这里算起
+
+    def _stamp(self):
+        if self.requested_at is None:
+            self.requested_at = time.monotonic()
 
     def bind(self, loop):
         self.loop = loop
@@ -56,6 +62,7 @@ class StopFlag:
         self.reason, self.code = reason, code
         if reason:
             log(f"【退出原因】{reason}")
+        self._stamp()
         self.thread.set()
         self._ev.set()
 
@@ -63,6 +70,7 @@ class StopFlag:
         try:
             self.loop.call_soon_threadsafe(self.request, reason, code)
         except RuntimeError:                      # 事件循环已经关了
+            self._stamp()
             self.thread.set()
 
     async def wait(self):
@@ -157,19 +165,45 @@ def validate_frame(fr):
     return out
 
 
+BLACK_PX = (0, 0, 0)
+DARK = 12                                    # 量化结果和原色都暗于这个值才压成纯黑
+
+
+def _quantize(pixels, k):
+    """把一串像素压到最多 k 色（中位切分），返回同长度的列表。"""
+    from PIL import Image
+    im = Image.new("RGB", (len(pixels), 1))
+    im.putdata(pixels)
+    q = im.quantize(colors=k, method=Image.Quantize.MEDIANCUT).convert("RGB")
+    return list(q.get_flattened_data() if hasattr(q, "get_flattened_data") else q.getdata())  # Pillow 12.1+ 弃用 getdata
+
+
+def _darken(srcs, outs):
+    """按调色板整体映射：一个量化色只有在它本身极暗、且映到它的原像素也全都极暗时，整个换成纯黑。
+    同一个量化色绝不拆成两种输出色，所以输出色数 ≤ 量化色数（+ 已有的纯黑）。"""
+    bright = {c for s, c in zip(srcs, outs) if max(s) >= DARK}
+    return [BLACK_PX if max(c) < DARK and c not in bright else c for c in outs]
+
+
 def reduce_colors(fr, n):
     """压到 n 色（0 = 不主动压，但最多 255 色）。BLE 一帧按 138 字节分包、每包等确认：
-    100 多色要 7 包（约 180 ms），16 色只要 4 包，帧率能高不少。黑色保持纯黑。"""
-    limit = min(n or MAX_COLORS, MAX_COLORS)
+    100 多色要 7 包（约 180 ms），16 色只要 4 包，帧率能高不少。黑色保持纯黑。
+    有纯黑时只量化非黑像素（留一个色给黑）：否则大片黑底会把少数亮色平均成暗色、再被压黑，
+    --colors 2 时整屏变黑。只有原色本来就很暗的整组像素才会被压成纯黑。结果色数一定 ≤ n。"""
+    limit = max(1, min(n or MAX_COLORS, MAX_COLORS))
     if len(set(fr)) <= limit:
         return fr
-    from PIL import Image
-    im = Image.new("RGB", (16, 16))
-    im.putdata(fr)
-    k = limit - 1 if (0, 0, 0) in fr else limit   # 给纯黑留一个位置
-    q = im.quantize(colors=k, method=Image.Quantize.MEDIANCUT).convert("RGB")
-    out = list(q.get_flattened_data() if hasattr(q, "get_flattened_data") else q.getdata())  # Pillow 12.1+ 弃用 getdata
-    return [(0, 0, 0) if src == (0, 0, 0) or max(c) < 12 else c for src, c in zip(fr, out)]
+    if limit == 1:                               # 只给 1 色：全屏一个颜色（有黑就用黑，免得黑底变色）
+        c = BLACK_PX if BLACK_PX in fr else _quantize(fr, 1)[0]
+        return [c] * len(fr)
+    if BLACK_PX not in fr:
+        return _darken(fr, _quantize(fr, limit))
+    idx = [i for i, px in enumerate(fr) if px != BLACK_PX]
+    srcs = [fr[i] for i in idx]
+    out = [BLACK_PX] * len(fr)
+    for i, c in zip(idx, _darken(srcs, _quantize(srcs, limit - 1))):
+        out[i] = c
+    return out
 
 
 class Quantizer:
@@ -180,14 +214,19 @@ class Quantizer:
         self._key, self._out = object(), None
         self.runs = self.hits = 0
 
+    def peek(self, key):
+        """key 正是上一次压的那帧就返回那次的结果（同一个对象），否则 None；不计数。"""
+        return self._out if key == self._key else None
+
     def __call__(self, fr, key=None):
         key = tuple(fr) if key is None else key
         if key == self._key:
             self.hits += 1
             return self._out
         out = reduce_colors(validate_frame(fr), self.colors)
-        if len(set(out)) > MAX_COLORS:            # 兜底：编码器调色板最多 255 色
-            raise ValueError("压色后仍超过 255 色")
+        cap = min(self.colors or MAX_COLORS, MAX_COLORS)
+        if len(set(out)) > cap:                   # 兜底：编码器调色板最多 255 色，也不超过 --colors
+            raise ValueError(f"压色后仍有 {len(set(out))} 色，超过 {cap}")
         self._key, self._out = key, out
         self.runs += 1
         return out

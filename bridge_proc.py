@@ -8,6 +8,7 @@ import json
 import os
 import signal
 import subprocess
+import tempfile
 import threading
 import time
 
@@ -74,7 +75,7 @@ class Owned:
         except PermissionError:
             return True
 
-    def stop(self, timeout=5.0):
+    def stop(self, timeout=5.0, kill_wait=1.0):
         if self.popen is not None:
             return reap(self.popen, timeout)
         _signal(self.pid, signal.SIGTERM, True)
@@ -83,6 +84,9 @@ class Owned:
             time.sleep(0.1)
         if self.alive():
             _signal(self.pid, signal.SIGKILL, True)
+            end = time.monotonic() + kill_wait    # SIGKILL 是异步的：短等它真走，免得调用方紧接着 alive() 误判
+            while self.alive() and time.monotonic() < end:
+                time.sleep(0.05)
         return None
 
 
@@ -94,11 +98,24 @@ class OwnerRecord:
         self.path, self.marker = path, marker
 
     def save(self, pid):
+        """同目录唯一临时文件写完再 os.replace：写一半被强杀也不会留下半截记录；失败删掉临时文件。"""
+        rec = {"pid": pid, "lstart": ps_field(pid, "lstart")}
+        tmp = None
         try:
-            with open(self.path, "w", encoding="utf-8") as fp:
-                json.dump({"pid": pid, "lstart": ps_field(pid, "lstart")}, fp)
+            fd, tmp = tempfile.mkstemp(dir=os.path.dirname(self.path) or ".",
+                                       prefix=f".{os.path.basename(self.path)}.", suffix=".tmp")
+            with os.fdopen(fd, "w", encoding="utf-8") as fp:
+                json.dump(rec, fp)
+            os.replace(tmp, self.path)
+            tmp = None
         except OSError:
             pass
+        finally:
+            if tmp is not None:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
 
     def clear(self):
         try:

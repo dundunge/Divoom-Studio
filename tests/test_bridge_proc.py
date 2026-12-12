@@ -4,8 +4,10 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -58,6 +60,20 @@ class SpawnTests(unittest.TestCase):
         self.assertFalse(o.alive())
 
 
+    def test_adopted_stubborn_process_really_gone_after_stop(self):
+        """接管的遗留进程不理 SIGTERM：SIGKILL 后 stop() 要短等它真走，返回时 alive() 就该是 False。"""
+        p = bp.spawn_isolated(STUBBORN, stdout=subprocess.PIPE)
+        p.stdout.readline()
+        threading.Thread(target=p.wait, daemon=True).start()      # 替 launchd 回收（测试里它是我们的子进程）
+        o = bp.Owned(p.pid)
+        try:
+            o.stop(0.3, kill_wait=2.0)
+            self.assertFalse(o.alive())
+        finally:
+            p.stdout.close()
+            bp.reap(p, 1)
+
+
 class OwnerTests(unittest.TestCase):
     def test_adopt_only_matching_process(self):
         with tempfile.TemporaryDirectory() as d:
@@ -84,6 +100,21 @@ class OwnerTests(unittest.TestCase):
                 self.assertIsNone(bp.OwnerRecord(path).adopt())
             finally:
                 bp.reap(p, 2)
+
+
+    def test_save_is_atomic_and_cleans_tmp(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "owner.json")
+            rec = bp.OwnerRecord(path)
+            with mock.patch.object(bp, "ps_field", lambda pid, f: "Mon Jan  1 00:00:00 2001"):
+                rec.save(4321)
+                with open(path, encoding="utf-8") as fp:
+                    self.assertEqual(fp.read(), '{"pid": 4321, "lstart": "Mon Jan  1 00:00:00 2001"}')
+                with mock.patch.object(bp.os, "replace", side_effect=OSError("盘满了")):
+                    rec.save(99)                                  # 失败不抛、旧记录不坏
+            self.assertEqual(os.listdir(d), ["owner.json"])
+            with open(path, encoding="utf-8") as fp:
+                self.assertIn("4321", fp.read())
 
 
 class LockTests(unittest.TestCase):

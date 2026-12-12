@@ -23,6 +23,11 @@ from bridge_hooks import HookProxy, StatusBoard  # noqa: E402
 REFUSED = urllib.error.URLError(ConnectionRefusedError(61, "Connection refused"))
 
 
+def offline_api(*a, **k):
+    """测试基类默认的 LedFx REST：一律拒绝，保证没打桩的路径（如后台效果巡检）绝不连到真实 8888。"""
+    raise ConnectionRefusedError(61, "单测禁止连真实 LedFx")
+
+
 def quiet():
     return mock.patch.object(b, "say", lambda *_: None)
 
@@ -33,7 +38,9 @@ class TmpPaths(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         d = self.tmp.name
-        for p in (mock.patch.object(b, "CONTROL", os.path.join(d, "control.json")),
+        for p in (mock.patch.object(b, "CFG_DIR", d),
+                  mock.patch.object(b, "api", offline_api),
+                  mock.patch.object(b, "CONTROL", os.path.join(d, "control.json")),
                   mock.patch.object(b, "LAST_EFFECT", os.path.join(d, "last.json")),
                   mock.patch.object(b, "OWNER", b.OwnerRecord(os.path.join(d, "owner.json"))),
                   mock.patch.object(b, "set_seq_wrap_mode", lambda *a: None),
@@ -108,6 +115,7 @@ class StopEffectTests(TmpPaths):
             e = b.Effect("divoom", None, ("soap2d", {}))
             await e.on()
             await e.off()
+            e.mark_audio_up()                     # 真实流程：推流重连上（AudioLink on_up）才 on_back
             await e.on()
             t.cancel()
             return ticks
@@ -127,14 +135,17 @@ class CleanupTests(TmpPaths):
         class Eff:
             touched = True
 
-            async def off(self):
+            def mark_audio_down(self):
+                pass
+
+            async def off(self, timeout=None):
                 order.append("effect")
                 if isinstance(off_result, BaseException):
                     raise off_result
                 return off_result
 
         class Aud:
-            async def close(self):
+            async def close(self, timeout=None):
                 order.append("audio")
 
         class Tr:
@@ -167,7 +178,8 @@ class CleanupTests(TmpPaths):
         return order
 
     def test_effect_off_before_stream_stop(self):
-        self.assertEqual(self.run_cleanup(True), ["display", "effect", "audio", "ddp", "ledfx"])
+        # 自己拉起的 LedFx 一律在断流前关：效果关了它还要 5 秒才释放音频源，期间断流也会回退开麦克风
+        self.assertEqual(self.run_cleanup(True), ["display", "effect", "ledfx", "audio", "ddp"])
 
     def test_effect_off_failed_owned_ledfx_closed_before_stream_stop(self):
         # 关效果出错也不跳过后续步骤；自己拉起的 LedFx 先关掉再断流
@@ -178,7 +190,10 @@ class CleanupTests(TmpPaths):
         class Eff:
             touched = False
 
-            async def off(self):
+            def mark_audio_down(self):
+                pass
+
+            async def off(self, timeout=None):
                 raise AssertionError("没开过效果不该关")
         asyncio.run(b.cleanup(None, Eff(), None, None, None))
 
@@ -273,6 +288,45 @@ class DisplayTests(TmpPaths):
             self.run_display(HookProxy(None), seconds=0.4, feed=feed)
         self.assertEqual(rc.call_count, 1)
 
+    def test_same_ddp_frame_decoded_once(self):
+        """连续多帧相同 DDP 数据：to_pixels 只调一次（没有 render 钩子直接跳过，有钩子复用解码结果）。"""
+        pkt = bytes([1, 0, 1, 1, 0, 0, 0, 0, 3, 0]) + bytes(range(256)) * 3
+
+        def feed(ddp):
+            loop = asyncio.get_running_loop()
+            for k in range(6):                                     # 比预览推一帧（0.12 秒）慢，不被合并
+                loop.call_later(0.15 * k, ddp.datagram_received, pkt, None)
+        for hooks in (HookProxy(None), proxy(RenderHooks())):
+            seen = []
+
+            class H(RenderHooks):
+                def render(self, fr, now):
+                    if fr is not None:
+                        seen.append(fr)
+                    return None
+            if hooks.has("render"):
+                hooks = HookProxy(H(), lambda *_: None)
+            with mock.patch.object(b, "to_pixels", wraps=b.to_pixels) as tp, \
+                    mock.patch.object(bridge_core, "reduce_colors", wraps=bridge_core.reduce_colors) as rc:
+                self.run_display(hooks, seconds=1.0, feed=feed)
+            self.assertEqual(tp.call_count, 1)
+            self.assertEqual(rc.call_count, 1)
+            if seen:                                               # 有 render 钩子：每个新帧都照样交给它
+                self.assertGreaterEqual(len(seen), 5)
+                self.assertTrue(all(f == seen[0] for f in seen))
+
+    def test_changed_ddp_frame_decoded_again(self):
+        def pkt(v):
+            return bytes([1, 0, 1, 1, 0, 0, 0, 0, 3, 0]) + bytes([v]) * 768
+
+        def feed(ddp):
+            loop = asyncio.get_running_loop()
+            for k, v in enumerate((10, 10, 20, 20, 10)):
+                loop.call_later(0.15 * k, ddp.datagram_received, pkt(v), None)
+        with mock.patch.object(b, "to_pixels", wraps=b.to_pixels) as tp:
+            self.run_display(HookProxy(None), seconds=0.9, feed=feed)
+        self.assertEqual(tp.call_count, 3)
+
     def test_bad_render_frame_skipped(self):
         h = RenderHooks(bad=True)
         self.run_display(proxy(h), seconds=0.4)
@@ -324,10 +378,55 @@ class BleTests(TmpPaths):
 
     def test_brightness_clamped_and_pause_blacks_screen(self):
         self.write_control('{"brightness": 250, "pause": true}')
-        with self.patch_connect(), mock.patch.object(b, "push_frame", mock.AsyncMock()):
+        pf = mock.AsyncMock()
+        with self.patch_connect(), mock.patch.object(b, "push_frame", pf):
             DisplayTests.run_display(self, HookProxy(None), seconds=0.4, ble=True)
         self.assertIn(("bright", 100), self.log)
-        self.assertIn(("black", 1), self.log)
+        black = [c for c in pf.await_args_list if c.args[1] == b.BLACK]
+        self.assertEqual(len(black), 1)                # 黑屏也走 push_frame（不经库里会重发分包的 static_image）
+        self.assertIs(black[0].kwargs.get("fast"), False)
+        self.assertNotIn(("black", 1), self.log)
+
+    ONE_FRAME = bytes([1, 0, 1, 1, 0, 0, 0, 0, 3, 0]) + bytes(range(256)) * 3
+
+    def feed_one(self, ddp):
+        """LedFx 只发一帧就不再发（静止画面）。"""
+        asyncio.get_running_loop().call_later(0.01, ddp.datagram_received, self.ONE_FRAME, None)
+
+    def test_reconnect_replays_last_frame_without_new_ddp(self):
+        ok = []
+
+        async def fake_push(client, fr, fast):
+            if not ok and not getattr(self, "_failed", False):
+                self._failed = True
+                raise EOFError("disconnected")
+            ok.append(list(fr))
+        with self.patch_connect(), mock.patch.object(b, "push_frame", fake_push):
+            DisplayTests.run_display(self, HookProxy(None), seconds=0.8, ble=True, feed=self.feed_one)
+        self.assertEqual(self.connects, 2)
+        self.assertEqual(len(ok), 1)                   # 重连后没有新 DDP 帧也把画面推回去了
+
+    def test_unpause_replays_last_frame_without_new_ddp(self):
+        ok = []
+
+        async def fake_push(client, fr, fast):
+            ok.append(list(fr))
+
+        def control(text, mtime):
+            self.write_control(text)
+            os.utime(b.CONTROL, (mtime, mtime))
+
+        def feed(ddp):
+            self.feed_one(ddp)
+            loop = asyncio.get_running_loop()
+            loop.call_later(0.3, control, '{"pause": true}', 1_000_000)
+            loop.call_later(1.3, control, '{"pause": false}', 1_000_100)
+        with self.patch_connect(), mock.patch.object(b, "push_frame", fake_push):
+            DisplayTests.run_display(self, HookProxy(None), seconds=2.6, ble=True, feed=feed)
+        frames = [f for f in ok if f != b.BLACK]
+        self.assertIn(b.BLACK, ok)                     # 暂停时黑过屏
+        self.assertEqual(len(frames), 2)               # 暂停前一次 + 取消暂停后重推一次
+        self.assertEqual(frames[0], frames[1])
 
     def test_stop_interrupts_startup_backoff(self):
         with self.patch_connect(always_fail=True), \
@@ -497,8 +596,8 @@ class RunTests(TmpPaths):
         order = []
 
         class FakeAudio:
-            def __init__(self, stop, board, hooks, latency, wav, on_lost, on_back):
-                self.stop, self.ready = stop, asyncio.Event()
+            def __init__(self, stop, board, hooks, latency, wav, on_lost, on_back, **kw):
+                self.stop, self.ready, self.connected = stop, asyncio.Event(), True
 
             def start(self):
                 async def life():
@@ -508,7 +607,7 @@ class RunTests(TmpPaths):
                     await asyncio.sleep(10)
                 self.task = asyncio.create_task(life())
 
-            async def close(self):
+            async def close(self, timeout=None):
                 order.append("audio")
                 self.task.cancel()
 
@@ -516,7 +615,7 @@ class RunTests(TmpPaths):
             async def on(self):
                 self.touched = True
 
-            async def off(self):
+            async def off(self, timeout=None):
                 order.append("effect")
 
         async def endpoint(self, factory, **kw):
@@ -529,6 +628,7 @@ class RunTests(TmpPaths):
         args = b.parse_args(["--no-ble"])
         with mock.patch.object(b, "launch_ledfx", mock.AsyncMock(return_value=None)), \
                 mock.patch.object(b, "ensure_device", lambda: "divoom"), \
+                mock.patch.object(b, "ensure_strip", lambda: None), \
                 mock.patch.object(b, "saved_effect", lambda: (None, {})), \
                 mock.patch.object(b, "AudioLink", FakeAudio), \
                 mock.patch.object(b, "Effect", FakeEffect), \
