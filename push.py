@@ -1,0 +1,272 @@
+"""把图片推到 Timebox Evo 的 16×16 屏上。
+
+用法（需在 Claude 输入框用 ! 运行，或在授予了蓝牙权限的终端里运行）：
+    .venv/bin/python -I push.py heart              # 内置图案：pet / oranges / heart / smile / rainbow / checker
+    .venv/bin/python -I push.py 某张图片.png        # 任意图片，自动缩到 16×16
+    .venv/bin/python -I push.py 图.png --fit contain --colors 32 --brightness 60
+    .venv/bin/python -I push.py heart --preview    # 只生成放大预览 PNG，不连音箱
+"""
+import argparse
+import asyncio
+import json
+import sys
+import time
+from pathlib import Path
+
+from PIL import Image
+
+import os
+
+LOCAL_CONFIG = Path(__file__).with_name("divoom.local.json")  # 本机私有配置，不进 Git
+
+
+def _load_address():
+    """设备地址：优先环境变量 DIVOOM_ADDRESS，其次 divoom.local.json 的 address；都没有返回空串。"""
+    addr = os.environ.get("DIVOOM_ADDRESS", "").strip()
+    if addr:
+        return addr
+    try:
+        return str(json.loads(LOCAL_CONFIG.read_text(encoding="utf-8")).get("address", "")).strip()
+    except (OSError, ValueError, AttributeError):
+        return ""
+
+
+ADDR = _load_address()  # Timebox-Evo-light 的 CoreBluetooth UUID（兼容旧代码；可能为空串）
+
+
+def require_address():
+    """真机连接前调用：没配地址就直接报错，避免空地址被库当成"自动连附近设备"。"""
+    if not ADDR:
+        raise SystemExit("未配置设备地址：请设置环境变量 DIVOOM_ADDRESS，"
+                         "或在 divoom.local.json 写 {\"address\": \"...\"}")
+    return ADDR
+N = 16
+
+# ---------- 包序号防溢出（import 本文件就生效，dance.py / ledfx_bridge.py 都用） ----------
+# divoom-protocol 的包序号是 16 位：握手后从 0x0101 往上数，数到 0xFFFF 再 +1 就回到 0x0000。
+# 高字节 0 = "还没握手"，设备当场踢掉 BLE 连接。每帧 3 个包，约 21760 帧就到头：
+# LedFx 快速推屏（约 12 帧/秒）正好每 30 分钟断一次，bridge.log 里两次断线间隔都是 21762 帧。
+# 这里改成数到 0xFFFF 后跳回 0x0100（高字节始终不为 0）。设备认不认这一跳没在真机上确认过，
+# 桥接会在跳之后自检；不认就记到 SEQ_STATE，以后改成快到头时主动重连。
+SEQ_STATE = Path(__file__).with_name("seq_wrap.json")
+SEQ_WRAP_TO = 0x0100
+SEQ_NEAR_END = 0xFF00                           # 不让跳时，序号过了这里就该主动重连
+
+
+def seq_wrap_mode():
+    """'try' 没验证过 / 'ok' 设备认 / 'bad' 设备不认（改为主动重连）。"""
+    try:
+        return json.loads(SEQ_STATE.read_text(encoding="utf-8")).get("wrap", "try")
+    except (OSError, ValueError):
+        return "try"
+
+
+def set_seq_wrap_mode(mode, why=""):
+    try:
+        SEQ_STATE.write_text(json.dumps({"wrap": mode, "why": why,
+                                         "time": time.strftime("%Y-%m-%d %H:%M:%S")},
+                                        ensure_ascii=False, indent=2), encoding="utf-8")
+    except OSError:
+        pass
+
+
+def _install_seq_guard():
+    try:
+        from divoom_protocol.session import DivoomSession
+    except ImportError:                           # 只做 --preview 时不需要库
+        return
+    if getattr(DivoomSession, "_seq_guard", False):
+        return
+    allow = seq_wrap_mode() != "bad"
+
+    def next_seq(self):
+        cur = self.seq
+        nxt = (cur + 1) & 0xFFFF
+        if nxt < SEQ_WRAP_TO and self._authenticated and allow:
+            nxt = SEQ_WRAP_TO
+            self.wrapped_at = time.monotonic()    # 桥接据此在跳之后自检
+            self.wraps = getattr(self, "wraps", 0) + 1
+        self.seq = nxt
+        return cur
+
+    DivoomSession.next_seq = next_seq
+    DivoomSession._seq_guard = True
+
+
+_install_seq_guard()
+
+
+async def push_frame(client, fr, fast=True):
+    """律动用：推一帧，等最后一个分包确认才返回（需 client._use_write_with_response = True）。
+    fast：前面的分包不等确认，只有最后一包等——同一特征的写入按顺序发出，最后一包确认了
+    说明前面都发完了，队列不会越积越多，每帧比每包都等快不少。fast=False 退回每包都等。"""
+    if not fast:
+        await client.static_image(fr)
+        return
+    from divoom_protocol import commands
+    from divoom_protocol.client import CHUNK_SIZE, WRITE_CHAR_UUID
+    pkts = commands.static_image(client.session, list(fr))
+    chunks = [p[i:i + CHUNK_SIZE] for p in pkts for i in range(0, len(p), CHUNK_SIZE)]
+    for i, ch in enumerate(chunks):
+        await client._ble.write_gatt_char(WRITE_CHAR_UUID, ch, response=(i == len(chunks) - 1))
+
+# ---------- 内置图案 ----------
+_HEART = [
+    "................",
+    "................",
+    "..RRR.....RRR...",
+    ".RRRRR...RRRRR..",
+    "RRRWRRR.RRRRRRR.",
+    "RRWRRRRRRRRRRRR.",
+    "RRRRRRRRRRRRRRR.",
+    "RRRRRRRRRRRRRRR.",
+    ".RRRRRRRRRRRRR..",
+    "..RRRRRRRRRRR...",
+    "...RRRRRRRRR....",
+    "....RRRRRRR.....",
+    ".....RRRRR......",
+    "......RRR.......",
+    ".......R........",
+    "................",
+]
+_SMILE = [
+    "................",
+    ".....YYYYYY.....",
+    "...YYYYYYYYYY...",
+    "..YYYYYYYYYYYY..",
+    ".YYYYYYYYYYYYYY.",
+    ".YYYKKYYYYKKYYY.",
+    "YYYYKKYYYYKKYYYY",
+    "YYYYYYYYYYYYYYYY",
+    "YYYYYYYYYYYYYYYY",
+    "YYKYYYYYYYYYYKYY",
+    ".YYKYYYYYYYYKYY.",
+    ".YYYKKYYYYKKYYY.",
+    "..YYYYKKKKYYYY..",
+    "...YYYYYYYYYY...",
+    ".....YYYYYY.....",
+    "................",
+]
+# 原创的 Claude 橙色小宠物（自绘 16×16 像素，用 Claude 品牌橙）
+_PET = [
+    "................",
+    "................",
+    "................",
+    "..OOOOOOOOOOOO..",
+    "..OOOOOOOOOOOO..",
+    "..OOOBOOOOBOOO..",
+    "OOOOOBOOOOBOOOOO",
+    "OOOOOOOOOOOOOOOO",
+    "..OOOOOOOOOOOO..",
+    "..OOOOOOOOOOOO..",
+    "...O.O....O.O...",
+    "...O.O....O.O...",
+    "...O.O....O.O...",
+    "................",
+    "................",
+    "................",
+]
+_PALETTE = {".": (0, 0, 0), "R": (230, 20, 40), "W": (255, 255, 255),
+            "Y": (255, 200, 0), "K": (60, 30, 0),
+            "O": (255, 105, 0), "B": (0, 0, 0)}
+
+
+def _from_ascii(rows):
+    return [_PALETTE[ch] for row in rows for ch in row]
+
+
+def _rainbow():
+    cols = [(255, 0, 0), (255, 127, 0), (255, 255, 0), (0, 255, 0),
+            (0, 200, 255), (0, 0, 255), (139, 0, 255), (255, 0, 180)]
+    return [cols[y // 2] for y in range(N) for _x in range(N)]
+
+
+def _oranges():
+    # 4 条竖向色带对比橙色：1=(255,60,0) 2=(255,90,0) 3=(255,120,0) 4=(217,119,87) 原品牌色
+    cols = [(255, 60, 0), (255, 90, 0), (255, 120, 0), (217, 119, 87)]
+    return [cols[x // 4] for _y in range(N) for x in range(N)]
+
+
+def _checker():
+    return [(255, 255, 255) if (x // 2 + y // 2) % 2 else (0, 0, 0)
+            for y in range(N) for x in range(N)]
+
+
+BUILTIN = {"pet": lambda: _from_ascii(_PET), "heart": lambda: _from_ascii(_HEART), "smile": lambda: _from_ascii(_SMILE),
+           "rainbow": _rainbow, "oranges": _oranges, "checker": _checker}
+
+
+# ---------- 图片转 16×16 ----------
+def image_to_pixels(path: Path, fit: str, colors: int):
+    im = Image.open(path)
+    im.seek(0)  # GIF 取第一帧
+    im = im.convert("RGBA")
+    bg = Image.new("RGBA", im.size, (0, 0, 0, 255))  # 透明部分垫黑
+    im = Image.alpha_composite(bg, im).convert("RGB")
+
+    w, h = im.size
+    if fit == "crop":  # 居中裁成正方形，填满屏幕
+        s = min(w, h)
+        im = im.crop(((w - s) // 2, (h - s) // 2, (w - s) // 2 + s, (h - s) // 2 + s))
+    elif fit == "contain":  # 完整保留，四周补黑边
+        s = max(w, h)
+        canvas = Image.new("RGB", (s, s), (0, 0, 0))
+        canvas.paste(im, ((s - w) // 2, (s - h) // 2))
+        im = canvas
+    # 原图本身就很小（像素画）用最近邻保持锐利，否则用高质量缩小
+    resample = Image.NEAREST if max(im.size) <= 64 else Image.LANCZOS
+    im = im.resize((N, N), resample)
+    # 设备调色板计数只有 1 个字节，量化到有限颜色数，同时让数据包更小
+    im = im.quantize(colors=max(2, min(colors, 128)), method=Image.MEDIANCUT,
+                     dither=Image.Dither.NONE).convert("RGB")
+    return list(im.getdata())
+
+
+def save_preview(pixels, out: Path, scale=20):
+    im = Image.new("RGB", (N, N))
+    im.putdata(pixels)
+    im.resize((N * scale, N * scale), Image.NEAREST).save(out)
+
+
+async def push(pixels, brightness):
+    from divoom_protocol import DivoomClient
+    async with DivoomClient() as c:
+        await c.connect(require_address())
+        await c.init_session()
+        if brightness is not None:
+            await c.set_brightness(brightness)
+        await c.static_image(pixels)
+        await asyncio.sleep(0.5)  # 给最后几个分包留时间
+    print("已推送到屏幕")
+
+
+def main():
+    ap = argparse.ArgumentParser(description="推 16×16 图到 Timebox Evo")
+    ap.add_argument("src", help="图片路径，或内置图案名：" + " / ".join(BUILTIN))
+    ap.add_argument("--fit", choices=["crop", "contain", "stretch"], default="crop",
+                    help="非正方形图片的处理：crop 居中裁剪（默认）/ contain 补黑边 / stretch 拉伸")
+    ap.add_argument("--colors", type=int, default=64, help="最多颜色数，默认 64")
+    ap.add_argument("--brightness", type=int, help="顺便设置亮度 0-100")
+    ap.add_argument("--preview", action="store_true", help="只生成放大预览 PNG，不连接音箱")
+    a = ap.parse_args()
+
+    if a.src in BUILTIN:
+        pixels = BUILTIN[a.src]()
+    else:
+        p = Path(a.src).expanduser()
+        if not p.is_file():
+            sys.exit(f"找不到图片：{p}（内置图案有：{', '.join(BUILTIN)}）")
+        pixels = image_to_pixels(p, a.fit, a.colors)
+
+    assert len(pixels) == 256
+    print(f"16×16，共 {len(set(pixels))} 种颜色")
+    if a.preview:
+        out = Path(__file__).with_name("preview.png")
+        save_preview(pixels, out)
+        print(f"预览已保存：{out}")
+        return
+    asyncio.run(push(pixels, a.brightness))
+
+
+if __name__ == "__main__":
+    main()

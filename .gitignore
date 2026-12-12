@@ -1,0 +1,33 @@
+# Machine-local settings and live capture
+.env
+.env.*
+*.local.json
+control.json
+seq_wrap.json
+ledfx_config/
+*.log
+*.wav
+*.pcm
+*.raw
+tmp/
+.runtime/
+.DS_Store
+# Environments and builds
+.venv*/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+build/
+*.app/
+audiotap/audiotap
+panel/icon.png
+# Local notes, source archives and generated previews
+/CLAUDE.md
+/HANDOFF.md
+/交接日志.md
+/开源调研_小宠物与律动.md
+assets/fox/*.zip
+assets/james.png
+/*.png
+/*.gif
