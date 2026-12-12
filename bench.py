@@ -11,7 +11,7 @@ import sys
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from push import ADDR, BUILTIN, N  # noqa: E402
+from push import BUILTIN, N, require_address  # noqa: E402
 
 BG = (0, 0, 0)
 WR = "49535343-8841-43f4-a8d4-ecbe34729bb3"
@@ -30,7 +30,7 @@ async def main():
     pet = BUILTIN["pet"]()
     frames = [pet, shifted(pet, 2)]
     async with DivoomClient() as c:
-        await c.connect(ADDR)
+        await c.connect(require_address())
         await c.init_session()
         ble = c._ble
         print(f"bleak 后端：{type(ble._backend).__name__}，MTU={ble.mtu_size}")
@@ -64,4 +64,5 @@ async def main():
         await c.static_image(pet)
 
 
-asyncio.run(main())
+if __name__ == "__main__":
+    asyncio.run(main())

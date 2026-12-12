@@ -1,6 +1,6 @@
 """把图片推到 Timebox Evo 的 16×16 屏上。
 
-用法（需在 Claude 输入框用 ! 运行，或在授予了蓝牙权限的终端里运行）：
+用法（在已授予蓝牙权限的终端或面板里运行；--preview 不连音箱，哪里都能跑）：
     .venv/bin/python -I push.py heart              # 内置图案：pet / oranges / heart / smile / rainbow / checker
     .venv/bin/python -I push.py 某张图片.png        # 任意图片，自动缩到 16×16
     .venv/bin/python -I push.py 图.png --fit contain --colors 32 --brightness 60
@@ -9,13 +9,12 @@
 import argparse
 import asyncio
 import json
+import os
 import sys
 import time
 from pathlib import Path
 
 from PIL import Image
-
-import os
 
 LOCAL_CONFIG = Path(__file__).with_name("divoom.local.json")  # 本机私有配置，不进 Git
 
@@ -26,9 +25,10 @@ def _load_address():
     if addr:
         return addr
     try:
-        return str(json.loads(LOCAL_CONFIG.read_text(encoding="utf-8")).get("address", "")).strip()
+        addr = json.loads(LOCAL_CONFIG.read_text(encoding="utf-8")).get("address")
     except (OSError, ValueError, AttributeError):
         return ""
+    return addr.strip() if isinstance(addr, str) else ""    # null / 数字等非字符串都当没配
 
 
 ADDR = _load_address()  # Timebox-Evo-light 的 CoreBluetooth UUID（兼容旧代码；可能为空串）
@@ -198,9 +198,9 @@ BUILTIN = {"pet": lambda: _from_ascii(_PET), "heart": lambda: _from_ascii(_HEART
 
 # ---------- 图片转 16×16 ----------
 def image_to_pixels(path: Path, fit: str, colors: int):
-    im = Image.open(path)
-    im.seek(0)  # GIF 取第一帧
-    im = im.convert("RGBA")
+    with Image.open(path) as src:
+        src.seek(0)  # GIF 取第一帧
+        im = src.convert("RGBA")
     bg = Image.new("RGBA", im.size, (0, 0, 0, 255))  # 透明部分垫黑
     im = Image.alpha_composite(bg, im).convert("RGB")
 
@@ -219,7 +219,13 @@ def image_to_pixels(path: Path, fit: str, colors: int):
     # 设备调色板计数只有 1 个字节，量化到有限颜色数，同时让数据包更小
     im = im.quantize(colors=max(2, min(colors, 128)), method=Image.MEDIANCUT,
                      dither=Image.Dither.NONE).convert("RGB")
-    return list(im.getdata())
+    return _pixels(im)
+
+
+def _pixels(im):
+    """逐像素 RGB 列表。Pillow 12.1+ 用 get_flattened_data（getdata 已弃用），旧版退回 getdata。"""
+    flat = getattr(im, "get_flattened_data", None)
+    return list(flat() if flat else im.getdata())
 
 
 def save_preview(pixels, out: Path, scale=20):

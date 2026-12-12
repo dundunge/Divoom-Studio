@@ -18,6 +18,7 @@ import argparse
 import asyncio
 import collections
 import os
+import signal
 import subprocess
 import sys
 import threading
@@ -27,8 +28,9 @@ import numpy as np
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
-from push import ADDR  # noqa: E402
+from push import require_address  # noqa: E402
 from stage import Choreo  # noqa: E402
+from panel_hooks import Hooks  # noqa: E402  面板状态 / 预览 / 音量（DIVOOM_PANEL=1 才输出）
 
 SR = 16000          # audiotap 输出采样率
 HOP = 512           # 每次分析 32 ms
@@ -218,6 +220,8 @@ class State:
         self.beats5 = 0                      # 最近 5 秒检出的底鼓数（打印用）
         self.clock = BeatClock()             # 节拍预测（在音频线程里按原始时间喂）
         self.lead = LEAD
+        self.proc = None                     # audiotap 子进程，退出时一定回收
+        self.hooks = Hooks(scene="music")
 
 
 CONTROL = os.path.join(HERE, "control.json")
@@ -244,7 +248,7 @@ def read_control(last_mtime):
 
 
 def audio_thread(state):
-    proc = subprocess.Popen([os.path.join(HERE, "audiotap", "audiotap")], stdout=subprocess.PIPE)
+    proc = state.proc
     an = Analyzer()
     nbytes = HOP * 4
     t0 = time.monotonic()
@@ -258,7 +262,9 @@ def audio_thread(state):
             # 灵敏度：门槛按倍数缩放（sens=1.5 → 门槛变成 1/1.5）
             an.kick.min_ratio = 0.15 / max(0.2, state.sens)
             an.snare.min_ratio = 0.25 / max(0.2, state.sens)
-            f = an.feed(np.frombuffer(buf, dtype="<f4"), t)
+            blk = np.frombuffer(buf, dtype="<f4")
+            state.hooks.audio(float(np.sqrt(np.mean(np.clip(blk, -1, 1) ** 2))))
+            f = an.feed(blk, t)
             n += 1
             with state.lock:
                 if f["beat"] is not None:
@@ -272,21 +278,47 @@ def audio_thread(state):
                       f"5 秒内鼓点 {state.beats5} 个{bpm}", flush=True)
                 state.beats5 = 0
     finally:
-        proc.terminate()
+        if state.alive:                      # 不是我们让它停的：audiotap 自己退了
+            print(f"audiotap 停了（退出码 {proc.poll()}），退出", flush=True)
+            state.hooks.status("audio_error")
+        stop_audiotap(proc)
         state.alive = False
 
 
-async def display_loop(state, stats, pet):
+def stop_audiotap(proc, wait=2.0):
+    """先 terminate，等不到再 kill，最后 wait 回收，不留僵尸 / 孤儿进程。"""
+    if proc is None:
+        return
+    try:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(wait)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(wait)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    try:
+        if proc.stdout:
+            proc.stdout.close()
+    except OSError:
+        pass
+
+
+async def display_loop(state, stats, pet, addr):
     from divoom_protocol import DivoomClient
     print("正在连接屏幕…", flush=True)
+    state.hooks.status("connecting")
     async with DivoomClient() as c:
-        await c.connect(ADDR)
+        await c.connect(addr)
         await c.init_session()
         c._use_write_with_response = True   # 等确认再发下一帧，避免 macOS 发送队列溢出丢帧
         with state.lock:
             state.pending.clear()
             state.ready = True
         print("屏幕已连接，放点音乐吧（Ctrl+C 退出）", flush=True)
+        state.hooks.status("connected")
         choreo, merger, mem = Choreo(pet=pet), Merger(), {}
         stats["t0"] = time.monotonic()
         ctl_mtime, next_ctl, paused = None, 0.0, False
@@ -306,6 +338,7 @@ async def display_loop(state, stats, pet):
                     paused = bool(ctl["pause"])
                     print(f"切换：角色 {choreo.pet}，灵敏度 {state.sens}，延迟 {state.delay}s，"
                           f"亮度 {ctl['brightness']}，{'暂停' if paused else '运行'}", flush=True)
+                    state.hooks.status("paused" if paused else "connected")
                     if paused:
                         await c.static_image([(0, 0, 0)] * 256)
             if paused:
@@ -320,23 +353,36 @@ async def display_loop(state, stats, pet):
             if f["beat"] is not None:
                 stats["beats"] += 1
             frame = choreo.step(now, f)
+            t1 = time.monotonic()
             await c.static_image(frame)     # 每帧约 180 ms，自然限速
+            state.hooks.sent(frame, (time.monotonic() - t1) * 1000)
             stats["frames"] += 1
 
 
 def run(delay, pet):
     if not os.access(os.path.join(HERE, "audiotap", "audiotap"), os.X_OK):
         sys.exit("找不到 audiotap/audiotap，请先编译")
+    addr = require_address()                # 没配地址先退，不白起 audiotap
+
+    def _term(*_):                          # 面板停止会发 SIGTERM：按 Ctrl+C 收尾
+        raise KeyboardInterrupt
+    signal.signal(signal.SIGTERM, _term)
     state = State()
     stats = {"frames": 0, "beats": 0, "t0": None}
     state.delay = delay
-    threading.Thread(target=audio_thread, args=(state,), daemon=True).start()
+    state.proc = subprocess.Popen([os.path.join(HERE, "audiotap", "audiotap")], stdout=subprocess.PIPE)
+    th = threading.Thread(target=audio_thread, args=(state,), daemon=True)
+    th.start()
     try:
-        asyncio.run(display_loop(state, stats, pet))
+        asyncio.run(display_loop(state, stats, pet, addr))
     except KeyboardInterrupt:
         pass
     finally:
         state.alive = False
+        state.hooks.status("stopping")
+        stop_audiotap(state.proc)
+        th.join(1.0)
+        state.hooks.close()
         if stats["t0"]:
             dur = time.monotonic() - stats["t0"]
             print(f"\n运行 {dur:.0f}s：跳了 {stats['beats']} 拍，推了 {stats['frames']} 帧，"
