@@ -1,16 +1,46 @@
 # Divoom Studio
 
-在 Apple 芯片 Mac 上使用 Divoom Timebox Evo 的 16×16 像素屏。音箱通过经典蓝牙播放音乐，画面通过单独的 BLE 连接发送。桌面面板管理两套独立的 Python 环境。
+歌停了，音箱抬眼看你。
 
-- 音乐模式由 ScreenCaptureKit 采集系统输出，桥接进程通过本机 WebSocket 交给 LedFx，再把 DDP 画面压到 16 色后推屏。
-- 宠物模式使用本地节拍检测和低帧率动画，可选大眼睛、橙色方块和小狐狸。
-- 单张图片可以通过 `push.py` 缩放和预览。
+在 Mac 上选 **LedFx 律动 → 自动**，让 Timebox Evo 的 256 颗灯珠跟着音乐跳。安静 10 秒，一双蓝眼睛就会冒出来，看看左边，再看看右边。过了一分钟开始犯困，两分钟后干脆把位置让给时钟。再放一首歌，频谱就回来了。
 
-## 首次安装
+![Divoom Studio 16×16 点阵画面示例](docs/scenes.png)
 
-以下命令适用于 macOS「终端」中的 zsh，工作目录为仓库根目录。已有配置的机器可跳过安装。需要 Xcode Command Line Tools、uv、Python 3.12 和 3.14。两份依赖清单记录本机验证过的版本，包含 macOS 专用依赖。
+*时钟上面是橙色的小时，下面是蓝色的分钟。最后三个图标分别表示任务完成、失败和等待确认。*
 
-先检查 SDK。此项目在 Apple Swift 6.3.3 和 macOS 26.5 SDK 下进行构建验证。若本机默认 SDK 与 Swift 不匹配，请将 `SDKROOT` 指向已安装且兼容的 SDK 目录。
+## 先挑个喜欢的玩法
+
+- **放歌时**，从频谱柱切到火焰、数字雨。支持渐变的效果可以换配色，点星号存起来，下次从菜单栏就能选。勾选「关闭窗口后在菜单栏后台运行」，就能把桌面留给别的窗口。
+- **写代码时**，打开「AI 任务提示」，瞄一眼音箱就知道任务还在跑，还是在等你确认。这项功能默认关闭。开启后，面板启动的桥接会读取本项目里的 AI Team 任务状态。独立的 Claude Code 和 Codex 需要[接入本地事件](docs/scenes.md)。
+- **想养只桌宠**，就在面板里选大眼睛、小狐狸或橙色方块。它们有自己慢一点的节奏，放在显示器底下刚好。
+
+<details>
+<summary>看看 Mac 上的控制面板</summary>
+
+![Divoom Studio 面板中的点阵预览、效果和配色](docs/panel.png)
+
+*这张离屏预览使用模拟画面和状态数据。实际帧率和推屏耗时以连接音箱后的读数为准。*
+
+</details>
+
+## 准备好一台 Mac 和一只 Timebox Evo
+
+当前构建面向 **Apple 芯片 Mac，macOS 14 或更高版本**。音箱用经典蓝牙放歌，屏幕走单独的 BLE 连接。所以能听到歌时，屏幕仍可能在等连接。
+
+原生 SwiftUI 面板负责启动和停止脚本。ScreenCaptureKit 采集 Mac 正在播放的声音，独立运行的 LedFx 在本机生成画面，桥接再将画面压到 16 色，发给音箱。**「暂停」只让屏幕变黑。要结束音频采集，请点「停止」。**
+
+新版目前通过了离线测试，蓝牙长时间重连和实际音画同步还需真机验证。
+
+## 安装、构建与离线检查
+
+以下命令在 macOS「终端」的 zsh 中运行，工作目录为仓库根目录。已有旧版环境可以直接跳到第二步。
+
+<details>
+<summary>① 第一次用，准备环境和屏幕地址</summary>
+
+已有配置的机器可以直接跳过这一步。开始前请准备 Xcode Command Line Tools、`uv`、Python 3.12 和 Python 3.14，仓库内的两份依赖清单记录了本机验证过的版本并包含 macOS 专用依赖。
+
+动手前先核对 SDK。此项目在 Apple Swift 6.3.3 和 macOS 26.5 SDK 下进行构建验证，如果本机默认 SDK 与 Swift 不匹配，请先将 `SDKROOT` 指向已安装且兼容的 SDK 目录。
 
 ```zsh
 swiftc -version
@@ -25,29 +55,57 @@ mkdir -p ledfx_config
 cp -n divoom.example.json divoom.local.json
 ```
 
-在本机的 `divoom.local.json` 中填写 `address`。它是 CoreBluetooth 在这台 Mac 上识别屏幕设备所用的 UUID。也可给启动进程设置 `DIVOOM_ADDRESS`，优先于本地文件。不要把此配置、录音、实际运行日志和 LedFx 用户目录加入版本库。
+还不知道屏幕地址？打开音箱，在终端运行下面这段命令。它会扫描附近的蓝牙设备 5 秒，只列出名称里带有 Timebox 的设备。macOS 可能会询问是否允许终端使用蓝牙。
 
-## 本机使用
+```zsh
+.venv/bin/python -IB - <<'PY'
+import asyncio
+from bleak import BleakScanner
 
-在「终端」的仓库根目录用 zsh 构建面板。构建产物保留在项目内，桌面旧版可以保留。移动项目后重新构建，以更新应用内的项目路径。
+for device in asyncio.run(BleakScanner.discover(timeout=5.0)):
+    if "timebox" in (device.name or "").lower():
+        print(device.name, device.address)
+PY
+```
+
+找到自己的 `Timebox-Evo-light`，把它旁边的 UUID 填到 `divoom.local.json` 的 `address` 里。这个地址由这台 Mac 的 CoreBluetooth 分配。也可以给启动进程设置环境变量 `DIVOOM_ADDRESS`，它的优先级高于本地文件。请勿把这份本地配置、录音文件、实际运行日志以及 LedFx 用户目录加入版本库。
+
+</details>
+
+<details>
+<summary>② 构建面板，放一首歌</summary>
+
+在仓库根目录用 zsh 构建面板，编译完成后直接打开项目内生成的 `.app`。构建产物留在项目内，桌面上的旧版可以照常保留。如果日后移动了项目目录，需要重新构建以更新应用内记录的项目路径。
 
 ```zsh
 zsh panel/build.sh
+open "panel/build/Divoom Studio.app"
 ```
 
-首次连接前请先停止旧面板或其他控制同一设备的脚本。系统会根据发起应用询问蓝牙和「屏幕与系统录音」权限，后者用于捕获系统播放的声音。可在「系统设置 → 隐私与安全性」核对，授权后重新打开应用。使用临时签名重新编译后可能需要重新授权。不要同时启动两个桥接进程。
+首次连接前先停止旧面板或其他控制同一设备的脚本，也不要同时启动两个桥接进程。系统会根据发起应用询问蓝牙和「屏幕与系统录音」权限，后者用于捕获系统播放的声音。可以在「系统设置 → 隐私与安全性」里核对，授权后重新打开应用。使用临时签名重新编译后可能需要重新授权。
 
-## 离线检查
+选「LedFx 律动」，点「开始」。等面板显示屏幕已连接，再播放音乐。如果画面有些跟不上，停止后选「低延迟」再启动。这个模式会更早丢掉积压的声音，遇到频繁卡顿可以切回「均衡」。
 
-在「终端」的仓库根目录用 zsh 运行。以下基础检查不连接设备。最后一项会在项目内生成或替换 `preview.png`。
+</details>
+
+<details>
+<summary>③ 手边没有音箱，也能跑的检查</summary>
+
+以下基础检查不连接设备，最后一项会在项目内生成或替换 `preview.png`。
 
 ```zsh
+.venv-ledfx/bin/python -IB -m unittest discover -s tests
+.venv-ledfx/bin/python -IB tools/smoke_offline.py
+.venv-ledfx/bin/python -IB bridge_bench.py
+zsh panel/build.sh --selftest
 .venv/bin/python -IB dance.py --selftest
 .venv/bin/python -IB push.py heart --preview
 ```
 
-`dance.py --selftest` 是合成节拍统计，输出的期望数量仅供比较。它不测量 LedFx 的音画延迟。`bench.py` 会真实连接设备、调高亮度并推送测试画面。即使使用 `--no-ble`，单独运行 `ledfx_bridge.py` 仍可能启动本机 LedFx、使用系统音频或修改配置。
+`dance.py --selftest` 跑的是合成节拍统计，输出的期望数量仅供比较，不测量 LedFx 的音画延迟。日常请不要默认运行 `bench.py`，它会真实连接设备、调高亮度并推送测试画面。即使使用了 `--no-ble`，单独运行 `ledfx_bridge.py` 仍可能启动本机 LedFx、使用系统音频或修改配置。
 
-## 素材与依赖
+</details>
 
-小狐狸来自 HDST 的 [Fox (animated)](https://opengameart.org/content/fox-animated)，授权说明见 [素材原文](assets/fox/readme.txt)。LedFx 作为独立程序运行，通过本机接口通信。仓库不包含 LedFx 运行环境、二进制文件或用户数据。
+## 素材与许可
+
+小狐狸像素动画来自 HDST 的 [Fox (animated)](https://opengameart.org/content/fox-animated)，授权说明见 [素材原文](assets/fox/readme.txt)。项目原创代码暂未指定许可证，第三方依赖和素材保留各自的许可。

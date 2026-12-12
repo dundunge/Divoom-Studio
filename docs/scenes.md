@@ -46,6 +46,6 @@
 下面是两条模拟事件。仍在仓库根目录的 zsh 中执行，它们只会写入本项目被 Git 忽略的临时状态文件。会话标识会被转换成短哈希。
 
 ```zsh
-printf '%s\\n' '{"hook_event_name":"Stop","session_id":"example"}' | .venv-ledfx/bin/python -IB ai_status.py hook --source claude-code
-printf '%s\\n' '{"type":"agent-turn-complete","thread-id":"example"}' | .venv-ledfx/bin/python -IB ai_status.py hook --source codex
+printf '%s\n' '{"hook_event_name":"Stop","session_id":"example"}' | .venv-ledfx/bin/python -IB ai_status.py hook --source claude-code
+printf '%s\n' '{"type":"agent-turn-complete","thread-id":"example"}' | .venv-ledfx/bin/python -IB ai_status.py hook --source codex
 ```
