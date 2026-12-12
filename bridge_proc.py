@@ -195,6 +195,13 @@ class LogFile:
             except (OSError, ValueError):
                 pass
 
+    def close(self):
+        with self.lock:
+            try:
+                self.fp.close()
+            except OSError:
+                pass
+
 
 class Tee:
     """stdout/stderr 同时写到日志文件。面板退出后管道断了（BrokenPipe）也不能打断收尾。"""

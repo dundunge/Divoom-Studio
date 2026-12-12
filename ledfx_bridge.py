@@ -58,6 +58,9 @@ LOCK = os.path.join(CFG_DIR, "bridge.lock")
 OWNER = OwnerRecord(os.path.join(CFG_DIR, "ledfx.owner.json"))
 EXIT_ERROR, EXIT_AUDIO, EXIT_BUSY, EXIT_LEDFX = 1, 3, 4, 5
 CONNECT_TIMEOUT, PUSH_TIMEOUT = 25.0, 5.0
+WS_SEND_TIMEOUT = 5.0                             # 一次 websocket 发送卡这么久 = 连接坏了，走重连
+BLE_FAST_TRIES, BLE_MAX_WAIT = 5, 60.0            # 屏幕连不上：前 5 次 1~15 秒重试，之后逐级降到 60 秒一次
+DEFAULT_CONFIG = {"filtered": False}              # 新装没存过效果时 equalizer2d 的初始参数
 MAX_PREVIEW = 600
 BLACK = [(0, 0, 0)] * 256
 
@@ -213,18 +216,30 @@ class Effect:
         self.lock = asyncio.Lock()
 
     async def on(self):
-        """开效果；正在退出时不开，返回 False。"""
+        """开效果；正在退出时不开，返回 False。LedFx 拒绝（HTTP 200 + status=failed）或
+        回读没有效果都抛 BridgeError，不报成功。"""
         async with self.lock:
             if self.stop is not None and self.stop.is_set():
                 say("正在退出，不再打开 LedFx 效果")
                 return False
             typ, conf = self.resume or ((self.wanted, {}) if self.wanted else self.saved)
+            typ, conf = typ or DEFAULT_EFFECT, conf or {}
+            if typ == DEFAULT_EFFECT and not conf:
+                conf = dict(DEFAULT_CONFIG)
             self.touched = True
-            await asyncio.to_thread(api, "POST", f"/virtuals/{self.vid}/effects",
-                                    {"type": typ or DEFAULT_EFFECT, "config": conf or {}})
+            r = await asyncio.to_thread(api, "POST", f"/virtuals/{self.vid}/effects",
+                                        {"type": typ, "config": conf})
+            if isinstance(r, dict) and r.get("status") == "failed":
+                raise BridgeError(f"LedFx 拒绝打开效果 {typ}："
+                                  f"{(r.get('payload') or {}).get('reason')}")
             cur = await asyncio.to_thread(api, "GET", f"/virtuals/{self.vid}")
-            say(f"LedFx 效果：{(cur[self.vid].get('effect') or {}).get('type')}"
-                f"（换效果：浏览器开 http://127.0.0.1:8888）")
+            try:
+                got = (cur[self.vid].get("effect") or {}).get("type")
+            except (KeyError, TypeError, AttributeError):
+                got = None
+            if not got:
+                raise BridgeError(f"打开效果 {typ} 后回读没有效果")
+            say(f"LedFx 效果：{got}（换效果：浏览器开 http://127.0.0.1:8888）")
             return True
 
     async def off(self):
@@ -366,9 +381,7 @@ class AudioLink:
                     up = time.monotonic()
                     await self._pump(ws)
                     with contextlib.suppress(Exception):
-                        self.mid += 1
-                        await ws.send_json({"id": self.mid, "type": "audio_stream_stop",
-                                            "client": CLIENT})
+                        await self._send(ws, {"type": "audio_stream_stop", "client": CLIENT})
                     return
             except BridgeError as e:
                 self._fail(str(e))
@@ -400,9 +413,13 @@ class AudioLink:
             if await self.stop.sleep(backoff(fails, 1, 8)):
                 return
 
-    async def _start(self, ws):
+    async def _send(self, ws, msg):
+        """发一条消息；卡住超过 WS_SEND_TIMEOUT 抛 TimeoutError（按断线处理，不无限等）。"""
         self.mid += 1
-        await ws.send_json({"id": self.mid, "type": "audio_stream_start", "client": CLIENT})
+        await asyncio.wait_for(ws.send_json({"id": self.mid, **msg}), WS_SEND_TIMEOUT)
+
+    async def _start(self, ws):
+        await self._send(ws, {"type": "audio_stream_start", "client": CLIENT})
         for _ in range(20):
             if await self.stop.sleep(0.25) or self.closing.is_set():
                 return False
@@ -424,9 +441,8 @@ class AudioLink:
                     pcm = await self.q.get(0.25)
                 except TimeoutError:
                     continue
-                self.mid += 1
-                await ws.send_json({"id": self.mid, "type": "audio_stream_data_v2",
-                                    "client": CLIENT, "data": base64.b64encode(pcm).decode()})
+                await self._send(ws, {"type": "audio_stream_data_v2", "client": CLIENT,
+                                      "data": base64.b64encode(pcm).decode()})
                 self.sent += 1
         finally:
             dr.cancel()
@@ -451,6 +467,15 @@ class AudioLink:
     # ---- 读线程这边 ----
     def _call(self, fn, *args):
         self.loop.call_soon_threadsafe(fn, *args)
+
+    def _fail_threadsafe(self, msg):
+        """读线程里报音频故障；事件循环已关也要把停止标志、原因和退出码留下。"""
+        try:
+            self._call(self._fail, msg)
+        except RuntimeError:
+            if not self.stop.is_set():
+                self.stop.reason, self.stop.code = f"音频故障：{msg}", EXIT_AUDIO
+            self.stop.thread.set()
 
     def _deliver(self, blk):
         if self._tap_err:
@@ -491,11 +516,9 @@ class AudioLink:
                 say(f"audiotap 停了（退出码 {code}），1 秒后自动重启，屏幕不断")
                 if self.closing.wait(1):
                     return
-        except RuntimeError:                      # 事件循环已关
-            pass
-        except Exception as e:
-            with contextlib.suppress(RuntimeError):
-                self._call(self._fail, f"读音频出错：{type(e).__name__}: {e}")
+        except Exception as e:                    # 含 RuntimeError（事件循环已关等）
+            if not self.closing.is_set():         # 正在收尾才算正常；否则不能静默假运行
+                self._fail_threadsafe(f"读音频出错：{type(e).__name__}: {e}")
 
 
 # ---------------- 画面：DDP → 最新帧 → BLE ----------------
@@ -584,14 +607,23 @@ class Screen:
                 return client
             except LocalError:
                 raise
-            except Exception as e:
-                wait = backoff(n)
-                if n == 1 or n % 5 == 0:
+            except (Exception, asyncio.CancelledError) as e:
+                if isinstance(e, asyncio.CancelledError) and asyncio.current_task().cancelling():
+                    raise                         # 是我们自己在被取消（收尾），照常退出
+                wait = self.wait_after(n)
+                if n == 1 or n % 5 == 0 or n == BLE_FAST_TRIES + 1:
+                    slow = "（屏幕一直连不上，降低重试频率）" if n > BLE_FAST_TRIES else ""
                     say(f"{'重连' if reconnect else '连接'}屏幕失败（第 {n} 次）："
-                        f"{type(e).__name__}: {e}，{wait:.0f} 秒后再试")
-            if await self.stop.sleep(wait):
+                        f"{type(e).__name__}: {e}，{wait:.0f} 秒后再试{slow}")
+            if await self.stop.sleep(wait):       # 等待期间随时可停
                 break
         return None
+
+    @staticmethod
+    def wait_after(n):
+        """第 n 次失败后等几秒：前 BLE_FAST_TRIES 次 1, 2, 4, 8, 15；之后 32, 60, 60… 封顶 BLE_MAX_WAIT。
+        长时间离线时既一直能重连，又不频繁占用蓝牙。"""
+        return backoff(n) if n <= BLE_FAST_TRIES else backoff(n, cap=BLE_MAX_WAIT)
 
     async def close(self):
         client, self.client = self.client, None
@@ -871,6 +903,9 @@ async def run(a, hooks):
     board = StatusBoard(hooks.status)
     board.set()                                   # 先报 connecting
     install_signals(loop, stop)
+    # --seconds 是全局超时：从启动算起，屏幕一直找不到、卡在重连等待里也能按时停
+    deadline = (loop.call_later(a.seconds, stop.request, "到了 --seconds 设定的时间")
+                if a.seconds else None)
     owned = transport = audio = effect = display = None
     try:
         owned = await launch_ledfx()
@@ -909,6 +944,8 @@ async def run(a, hooks):
         traceback.print_exc()
         stop.request(f"出错：{type(e).__name__}: {e}", EXIT_ERROR)
     finally:
+        if deadline is not None:
+            deadline.cancel()
         stop.request()
         board.set(stopping=True)
         await cleanup(display, effect, audio, transport, owned)
@@ -937,19 +974,39 @@ def main(argv=None):
         require_address()                         # 没地址立刻报错，免得空地址连到别的设备
     os.makedirs(CFG_DIR, exist_ok=True)           # 新装 / 删过配置目录：日志和锁都放在这里
     log = LogFile(BRIDGE_LOG, max_bytes=2_000_000, backups=2)
-    sys.stdout, sys.stderr = Tee(sys.stdout, log), Tee(sys.stderr, log)
-    say(f"====== 桥接启动 {time.strftime('%Y-%m-%d %H:%M:%S')}（延迟模式 {a.latency}）======")
-    lock = SingleInstance(LOCK)
-    if not lock.acquire():
-        why("已有一个桥接在运行，不重复启动（不碰它的 LedFx 和效果）")
-        return EXIT_BUSY
+    out, err = sys.stdout, sys.stderr
+    sys.stdout, sys.stderr = Tee(out, log), Tee(err, log)
     try:
-        return asyncio.run(run(a, load_hooks(say)))
-    except KeyboardInterrupt:                     # 信号处理装好之前就被打断
-        why("收到停止（启动早期）")
-        return 130
-    finally:
-        lock.release()
+        say(f"====== 桥接启动 {time.strftime('%Y-%m-%d %H:%M:%S')}（延迟模式 {a.latency}）======")
+        lock = SingleInstance(LOCK)
+        if not lock.acquire():
+            why("已有一个桥接在运行，不重复启动（不碰它的 LedFx 和效果）")
+            return EXIT_BUSY
+        hooks = None
+        try:
+            hooks = load_hooks(say)
+            return asyncio.run(run(a, hooks))
+        except KeyboardInterrupt:                 # 信号处理装好之前就被打断
+            why("收到停止（启动早期）")
+            return 130
+        finally:
+            close_hooks(hooks)
+            lock.release()
+    finally:                                      # 还原 stdout/stderr 并关日志，多次调用 main 不泄漏
+        with contextlib.suppress(Exception):
+            sys.stdout.flush()
+        sys.stdout, sys.stderr = out, err
+        log.close()
+
+
+def close_hooks(hooks):
+    """可选扩展有 close() 就调一次（出错只记日志）。"""
+    fn = getattr(getattr(hooks, "impl", None), "close", None)
+    if callable(fn):
+        try:
+            fn()
+        except Exception as e:
+            say(f"扩展 close() 出错（已忽略）：{type(e).__name__}: {e}")
 
 
 if __name__ == "__main__":
