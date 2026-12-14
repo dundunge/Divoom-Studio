@@ -2,99 +2,113 @@
 
 歌停了，音箱抬眼看你。
 
-在 Mac 上选 **LedFx 律动 → 自动**，让 Timebox Evo 的 256 颗灯珠跟着音乐跳。安静 10 秒，一双蓝眼睛就会冒出来，看看左边，再看看右边。过了一分钟开始犯困，两分钟后干脆把位置让给时钟。再放一首歌，频谱就回来了。
+Divoom Studio 是一个 Mac 应用，让 Divoom Timebox Evo 的 16×16 像素屏跟着电脑里放的歌跳。放歌时，频谱、火焰、数字雨、踩拍的小图案轮着上。安静 10 秒，一双蓝眼睛冒出来左右张望；过一分钟开始犯困，两分钟后换成时钟。再放一首歌，律动又回来了。
 
 ![Divoom Studio 16×16 点阵画面示例](docs/scenes.png)
 
 *时钟上面是橙色的小时，下面是蓝色的分钟。最后三个图标分别表示任务完成、失败和等待确认。*
 
-## 先挑个喜欢的玩法
+## 能玩什么
 
-- **放歌时**，从频谱柱切到火焰、数字雨。支持渐变的效果可以换配色，点星号存起来，下次从菜单栏就能选。勾选「关闭窗口后在菜单栏后台运行」，就能把桌面留给别的窗口。
-- **写代码时**，打开「AI 任务提示」，瞄一眼音箱就知道任务还在跑，还是在等你确认。这项功能默认关闭。开启后，面板启动的桥接会读取本项目里的 AI Team 任务状态。独立的 Claude Code 和 Codex 需要[接入本地事件](docs/scenes.md)。
-- **想看图案踩拍子**，就在面板里选「节拍图」。自带八款原创 16×16 图案：心跳、光环、星星、音符、闪电、小猫、烟花、隧道。还有两套混搭，每拍换一个图案。换图不用重开面板，在仓库根目录运行 `.venv-ledfx/bin/python -IB tools/beat_gif.py --use cat` 即可，`--list` 列出全部图案。如果正在放节拍图，屏幕当场就换；不然下次选「节拍图」时生效。[看看全部图案](docs/beats.png)
-- **想养只桌宠**，就在面板里选大眼睛、小狐狸或橙色方块。它们有自己慢一点的节奏，放在显示器底下刚好。
+- **听歌律动**：LedFx 的二维效果直接画到音箱上。支持渐变的效果可以换配色，点星号收藏，下次从菜单栏一键切换。
+- **自动换场**：选「LedFx 律动 → 自动」，静音时依次换成大眼睛、打瞌睡、时钟，有声音再切回律动。
+- **节拍图**：八款原创 16×16 小图案跟着鼓点跳，包括心跳、光环、星星、音符、闪电、小猫、烟花和隧道，还有两套每拍换图的混搭。[看看全部图案](docs/beats.png)
+- **桌宠**：大眼睛、小狐狸、橙色方块，各有自己慢悠悠的节奏，放在显示器底下刚好。
+- **AI 任务提示**（默认关闭）：写代码时瞄一眼音箱，就知道任务是在跑、等你确认，还是已经完成。用法见[场景说明](docs/scenes.md)。
 
 <details>
-<summary>看看 Mac 上的控制面板</summary>
+<summary>看看控制面板</summary>
 
 ![Divoom Studio 面板中的点阵预览、效果和配色](docs/panel.png)
 
-*这张离屏预览使用模拟画面和状态数据。实际帧率和推屏耗时以连接音箱后的读数为准。*
+*这张预览使用模拟数据，实际帧率和推屏耗时以连上音箱后的读数为准。*
 
 </details>
 
-## 准备好一台 Mac 和一只 Timebox Evo
+## 下载安装
 
-当前构建面向 **Apple 芯片 Mac，macOS 14 或更高版本**。音箱用经典蓝牙放歌，屏幕走单独的 BLE 连接。所以能听到歌时，屏幕仍可能在等连接。
+**需要：** Apple 芯片的 Mac（M1 及以后），macOS 14 或更高版本；一台 Divoom Timebox Evo。目前只有 Mac 版，暂不支持 Windows 和 Linux。
 
-原生 SwiftUI 面板负责启动和停止脚本。ScreenCaptureKit 采集 Mac 正在播放的声音，独立运行的 LedFx 在本机生成画面，桥接再将画面压到 16 色，发给音箱。**「暂停」只让屏幕变黑。要结束音频采集，请点「停止」。**
+1. 到 [Releases](https://github.com/dundunge/Divoom-Studio/releases/latest) 下载 `Divoom-Studio-<版本>-macOS-arm64.dmg`。
+2. 打开 DMG，把 **Divoom Studio** 拖进「应用程序」。
+3. 这个应用没有经过苹果公证，第一次打开前，请在「终端」里运行一次下面这行命令，解除下载隔离：
 
-新版目前通过了离线测试，蓝牙长时间重连和实际音画同步还需真机验证。
+   ```zsh
+   xattr -dr com.apple.quarantine "/Applications/Divoom Studio.app"
+   ```
 
-## 安装、构建与离线检查
+   不想用终端也可以：先双击打开一次，被拦下后到「系统设置 → 隐私与安全性」，在页面下方点「仍要打开」。如果之后点「开始」没有反应、日志里出现进程被系统终止的提示，再运行一次上面的命令。
 
-以下命令在 macOS「终端」的 zsh 中运行，工作目录为仓库根目录。已有旧版环境可以直接跳到第二步。
+安装包里自带 Python、LedFx 和全部依赖，不用另外装任何东西。想核对下载是否完整，可以用 `shasum -a 256` 对照 Release 里的 `.sha256` 文件。
 
-<details>
-<summary>① 第一次用，准备环境和屏幕地址</summary>
+## 第一次连接
 
-已有配置的机器可以直接跳过这一步。开始前请准备 Xcode Command Line Tools、`uv`、Python 3.12 和 Python 3.14，仓库内的两份依赖清单记录了本机验证过的版本并包含 macOS 专用依赖。
+1. 打开音箱，用 Mac 的蓝牙连上 `Timebox-Evo-audio` 放歌（和平时用蓝牙音箱一样）。
+2. 打开 Divoom Studio，选「LedFx 律动」，点「开始」。
+3. 按系统提示允许 **蓝牙** 和 **录屏与系统录音**。前者用来给屏幕推画面，后者用来听 Mac 正在播放的声音，应用不会录屏，也不会保存录音。
+4. 第一次启动时，应用会自动在附近查找 `Timebox-Evo-light`，并记下它的地址，之后就不用再找了。面板显示「屏幕已连接」后，放一首歌试试。
 
-动手前先核对 SDK。此项目在 Apple Swift 6.3.3 和 macOS 26.5 SDK 下进行构建验证，如果本机默认 SDK 与 Swift 不匹配，请先将 `SDKROOT` 指向已安装且兼容的 SDK 目录。
+音箱用经典蓝牙放歌，屏幕走另一条 BLE 连接，所以能听到歌的时候，屏幕可能还在连接中，等几秒就好。
+
+**「暂停」只让屏幕变黑，「停止」才会结束声音采集。** 画面跟不上节奏时，停止后选「低延迟」再启动。
+
+## 遇到问题
+
+**点了「开始」，几秒后又停了。** 展开面板底部的「日志」。如果看到 `SCStreamErrorDomain Code=-3801`，到「系统设置 → 隐私与安全性 → 录屏与系统录音」打开 **Divoom Studio**，按提示退出并重新打开应用。
+
+**提示没找到音箱。** 确认音箱已开机、在 Mac 附近，并且「系统设置 → 隐私与安全性 → 蓝牙」里允许了 Divoom Studio。同时只能有一个程序控制屏幕，请先关掉手机上的 Divoom App 或其他控制脚本。
+
+**音乐一放屏幕就断开。** 多半是有别的应用（比如某些音乐播放器或会议软件）打开了麦克风。如果 Mac 没有其他麦克风，系统会把音箱当成麦克风，并切到通话模式，屏幕连接随之断开。请到「系统设置 → 隐私与安全性 → 麦克风」关掉不需要的应用，或者给 Mac 接一个别的输入设备，在「声音 → 输入」里设为默认。
+
+**想换节拍图。** 在「终端」里运行：
 
 ```zsh
-swiftc -version
-ls -ld /Library/Developer/CommandLineTools/SDKs/MacOSX*.sdk
-export SDKROOT=/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk
+cd ~/Library/Application\ Support/Divoom\ Studio
+.venv-ledfx/bin/python -I tools/beat_gif.py --list        # 看全部图案
+.venv-ledfx/bin/python -I tools/beat_gif.py --use cat     # 换成小猫
+```
+
+正在放节拍图的话，屏幕当场就会换；否则下次选「节拍图」时生效。
+
+## 数据放在哪里，怎么卸载
+
+应用本身在「应用程序」里，运行时的设置、LedFx 配置、日志和设备地址都在 `~/Library/Application Support/Divoom Studio`。
+
+卸载时，把 Divoom Studio 拖进废纸篓，再删掉这个文件夹即可。如果还想撤销权限，到「隐私与安全性」的「蓝牙」和「录屏与系统录音」里移除它。
+
+## 从源码构建
+
+以下命令都在仓库根目录、macOS「终端」的 zsh 中运行。需要 Xcode 命令行工具和 [uv](https://docs.astral.sh/uv/)。
+
+**打一个和 Release 一样的 DMG：**
+
+```zsh
+DIVOOM_VERSION=2.0.0 zsh panel/package.sh
+```
+
+产物在 `dist/`。脚本会自动下载独立的 Python 3.12，装好依赖，编译面板和 audiotap，签名后跑一遍不连设备的自测，最后生成 DMG。如果本机默认的 macOS SDK 与 Swift 编译器版本不配套（报 `unknown architecture` 或类似错误），先用 `export SDKROOT=…/MacOSX26.5.sdk` 指定一个配套的 SDK。
+
+<details>
+<summary>开发时直接用仓库目录运行</summary>
+
+开发模式下，面板直接使用仓库里的两个 Python 环境，数据写在仓库目录（这些文件已在 `.gitignore` 里）。
+
+```zsh
 uv venv --python 3.12 .venv-ledfx
 uv pip install --python .venv-ledfx/bin/python -r requirements/ledfx-macos-py312.txt
 uv venv --python 3.14 .venv
 uv pip install --python .venv/bin/python -r requirements/pet-macos-py314.txt
-swiftc -O -sdk "$SDKROOT" -target arm64-apple-macosx14.0 -o audiotap/audiotap audiotap/main.swift
-mkdir -p ledfx_config
-cp -n divoom.example.json divoom.local.json
-```
-
-还不知道屏幕地址？打开音箱，在终端运行下面这段命令。它会扫描附近的蓝牙设备 5 秒，只列出名称里带有 Timebox 的设备。macOS 可能会询问是否允许终端使用蓝牙。
-
-```zsh
-.venv/bin/python -IB - <<'PY'
-import asyncio
-from bleak import BleakScanner
-
-for device in asyncio.run(BleakScanner.discover(timeout=5.0)):
-    if "timebox" in (device.name or "").lower():
-        print(device.name, device.address)
-PY
-```
-
-找到自己的 `Timebox-Evo-light`，把它旁边的 UUID 填到 `divoom.local.json` 的 `address` 里。这个地址由这台 Mac 的 CoreBluetooth 分配。也可以给启动进程设置环境变量 `DIVOOM_ADDRESS`，它的优先级高于本地文件。请勿把这份本地配置、录音文件、实际运行日志以及 LedFx 用户目录加入版本库。
-
-</details>
-
-<details>
-<summary>② 构建面板，放一首歌</summary>
-
-在仓库根目录用 zsh 构建面板，编译完成后直接打开项目内生成的 `.app`。构建产物留在项目内，桌面上的旧版可以照常保留。如果日后移动了项目目录，需要重新构建以更新应用内记录的项目路径。
-
-```zsh
+swiftc -O -target arm64-apple-macosx14.0 -o audiotap/audiotap audiotap/main.swift
 zsh panel/build.sh
 open "panel/build/Divoom Studio.app"
 ```
 
-首次连接前先停止旧面板或其他控制同一设备的脚本，也不要同时启动两个桥接进程。项目放在「文稿」里时，macOS 可能会先询问文件访问权限，面板需要读取这里的配置。启动律动时还需要蓝牙和「录屏与系统录音」权限，后者用于捕获系统播放的声音。
-
-选「LedFx 律动」，点「开始」。等面板显示屏幕已连接，再播放音乐。如果画面有些跟不上，停止后选「低延迟」再启动。这个模式会更早丢掉积压的声音，遇到频繁卡顿可以切回「均衡」。
-
-**点了「开始」，几秒后又停了？** 展开面板底部的「日志」。如果看到 `SCStreamErrorDomain Code=-3801`，请到「系统设置 → 隐私与安全 → 录屏与系统录音」里打开 **Divoom Studio** 的开关，按系统提示退出并重新打开，再点「开始」。旧版「Divoom 律动面板」的授权不会自动转给新版。使用临时签名重新编译后也可能需要重新授权。
+设备地址会在第一次从面板启动时自动查找，也可以手动写进 `divoom.local.json` 的 `address`，或者设置环境变量 `DIVOOM_ADDRESS`。请不要把本地配置、录音、运行日志和 `ledfx_config/` 提交到仓库。
 
 </details>
 
 <details>
-<summary>③ 手边没有音箱，也能跑的检查</summary>
-
-以下基础检查不连接设备，最后一项会在项目内生成或替换 `preview.png`。
+<summary>不连音箱的检查</summary>
 
 ```zsh
 .venv-ledfx/bin/python -IB -m unittest discover -s tests
@@ -105,10 +119,16 @@ zsh panel/build.sh --selftest
 .venv/bin/python -IB push.py heart --preview
 ```
 
-`dance.py --selftest` 跑的是合成节拍统计，输出的期望数量仅供比较，不测量 LedFx 的音画延迟。日常请不要默认运行 `bench.py`，它会真实连接设备、调高亮度并推送测试画面。即使使用了 `--no-ble`，单独运行 `ledfx_bridge.py` 仍可能启动本机 LedFx、使用系统音频或修改配置。
+`bench.py` 会真实连接设备、调高亮度并推送测试画面，日常不要运行。单独运行 `ledfx_bridge.py` 也会启动本机 LedFx、采集系统声音。
 
 </details>
 
+**发布新版本：** 推一个 `v` 开头的标签，比如 `git tag v2.0.1 && git push origin v2.0.1`。GitHub Actions 会在 Apple 芯片的 Mac 上打包，并把 DMG 发布到 Releases，流程见 [.github/workflows/release.yml](.github/workflows/release.yml)。
+
+## 工作原理
+
+原生 SwiftUI 面板负责启动和停止后台程序。`audiotap` 用 ScreenCaptureKit 采集 Mac 正在播放的声音，交给本机运行的 [LedFx](https://github.com/LedFx/LedFx) 生成画面。桥接程序再把画面压到 16 色，通过 BLE 推给音箱，每帧大约 60 毫秒。桌宠模式不经过 LedFx，由 `dance.py` 自己检测鼓点并作画。
+
 ## 素材与许可
 
-小狐狸像素动画来自 HDST 的 [Fox (animated)](https://opengameart.org/content/fox-animated)，授权说明见 [素材原文](assets/fox/readme.txt)。项目原创代码暂未指定许可证，第三方依赖和素材保留各自的许可。
+小狐狸像素动画来自 HDST 的 [Fox (animated)](https://opengameart.org/content/fox-animated)，授权说明见[素材原文](assets/fox/readme.txt)。项目原创代码暂未指定许可证，第三方依赖和素材保留各自的许可，安装包中自带的 Python 和各依赖库同样适用各自的许可。

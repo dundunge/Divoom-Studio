@@ -8,6 +8,7 @@
 """
 import argparse
 import asyncio
+import concurrent.futures
 import json
 import os
 import sys
@@ -35,10 +36,72 @@ def _load_address():
 ADDR = _load_address()  # Timebox-Evo-light 的 CoreBluetooth UUID（兼容旧代码；可能为空串）
 
 
+def _scan(timeout):
+    """扫附近 BLE 设备，返回 [(名字, 地址, 信号强度)]。在独立线程里跑自己的事件循环，调用方有没有循环都行。"""
+    def run():
+        from bleak import BleakScanner
+        found = asyncio.run(BleakScanner.discover(timeout=timeout, return_adv=True))
+        return [((adv.local_name or dev.name or ""), dev.address, adv.rssi) for dev, adv in found.values()]
+    with concurrent.futures.ThreadPoolExecutor(1) as ex:
+        return ex.submit(run).result()
+
+
+def _save_address(addr):
+    """记进 divoom.local.json（保留文件里其他字段），原子写。"""
+    try:
+        cur = json.loads(LOCAL_CONFIG.read_text(encoding="utf-8"))
+        if not isinstance(cur, dict):
+            cur = {}
+    except (OSError, ValueError):
+        cur = {}
+    cur["address"] = addr
+    tmp = None
+    try:
+        fd, tmp = tempfile.mkstemp(dir=LOCAL_CONFIG.parent, prefix=f".{LOCAL_CONFIG.name}.", suffix=".tmp")
+        with os.fdopen(fd, "w", encoding="utf-8") as fp:
+            json.dump(cur, fp, ensure_ascii=False, indent=2)
+        os.replace(tmp, LOCAL_CONFIG)
+        tmp = None
+        return True
+    except OSError:
+        return False
+    finally:
+        if tmp is not None:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+
+
+def discover_address(timeout=8.0, scan=None):
+    """找附近名字里同时有 timebox 和 light 的设备（Timebox-Evo-light），取信号最强的；找不到返回空串。"""
+    print(f"还没记过音箱地址，正在找附近的 Timebox-Evo-light（约 {timeout:.0f} 秒）…", flush=True)
+    try:
+        found = (scan or _scan)(timeout)
+    except Exception as e:                       # 蓝牙没开 / 没授权 / 后端异常
+        print(f"找音箱失败：{type(e).__name__}: {e}", flush=True)
+        return ""
+    hits = sorted((d for d in found if "timebox" in d[0].lower() and "light" in d[0].lower()),
+                  key=lambda d: d[2] if isinstance(d[2], (int, float)) else -999, reverse=True)
+    if not hits:
+        return ""
+    name, addr, _ = hits[0]
+    if len(hits) > 1:
+        print(f"附近有 {len(hits)} 台 Timebox，先连信号最强的一台", flush=True)
+    saved = _save_address(addr)
+    print(f"找到 {name}{'，已记下地址，下次不用再找' if saved else '（地址没能存下，下次还会再找）'}", flush=True)
+    return addr
+
+
 def require_address():
-    """真机连接前调用：没配地址就直接报错，避免空地址被库当成"自动连附近设备"。"""
+    """真机连接前调用：没配地址就直接报错，避免空地址被库当成"自动连附近设备"。
+    面板启动时带 DIVOOM_DISCOVER=1：没配地址就先自动找一次，找到记进 divoom.local.json。"""
+    global ADDR
+    if not ADDR and os.environ.get("DIVOOM_DISCOVER", "").strip() == "1":
+        ADDR = discover_address()
     if not ADDR:
-        raise SystemExit("未配置设备地址：请设置环境变量 DIVOOM_ADDRESS，"
+        raise SystemExit("没找到音箱：请打开 Timebox Evo、放在 Mac 附近，确认已允许本应用使用蓝牙后再试；"
+                         "也可以设置环境变量 DIVOOM_ADDRESS，"
                          "或在 divoom.local.json 写 {\"address\": \"...\"}")
     return ADDR
 N = 16

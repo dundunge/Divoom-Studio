@@ -1,0 +1,57 @@
+# 推 v* 标签时在 GitHub 的 Apple 芯片 Mac 上打 DMG，并发布到 Releases。
+# 也可以在 Actions 页面手动运行（只打包、上传构件，不发布）。
+name: 发布 Mac 安装包
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  macos:
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v6
+
+      - name: 版本号
+        id: ver
+        run: |
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then v="${GITHUB_REF_NAME#v}"; else v="0.0.0-${GITHUB_SHA::7}"; fi
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+
+      - name: 打包
+        env:
+          DIVOOM_VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          swiftc -version
+          zsh panel/package.sh
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Divoom-Studio-${{ steps.ver.outputs.version }}-macOS-arm64
+          path: dist/*.dmg*
+
+      - name: 发布 Release
+        if: github.ref_type == 'tag'
+        uses: softprops/action-gh-release@v2
+        with:
+          name: Divoom Studio ${{ steps.ver.outputs.version }}
+          files: |
+            dist/*.dmg
+            dist/*.dmg.sha256
+          body: |
+            Mac 版安装包（Apple 芯片，macOS 14 及以上）。下载 DMG，把 Divoom Studio 拖进「应用程序」即可。
+
+            这个版本没有经过苹果公证。第一次打开前请在「终端」运行一次：
+
+            ```
+            xattr -dr com.apple.quarantine "/Applications/Divoom Studio.app"
+            ```
+
+            安装、首次连接和权限设置详见 [README](https://github.com/${{ github.repository }}#readme)。

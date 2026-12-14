@@ -4,8 +4,8 @@
 #   zsh panel/build.sh --selftest         # 编译后跑无界面自测（假桥接，不碰蓝牙 / LedFx / 音频）
 #   DIVOOM_SIGN_IDENTITY="证书名" zsh panel/build.sh   # 或 --sign "证书名"：用自选代码签名身份，重编译后录屏权限不失效
 #   SDKROOT=/path/MacOSX26.5.sdk zsh panel/build.sh    # 指定 SDK；不指定就自动找与当前 swiftc 匹配的 MacOSX SDK
-# 不删旧面板「Divoom 律动面板.app」，不复制到桌面；新面板在运行时拒绝覆盖。
-# 旧面板源码 main.swift 保留不编。
+#   zsh panel/build.sh --release          # 发布版骨架到 dist/（不记项目路径，连 audiotap 一起编），由 panel/package.sh 调用
+# 不复制到桌面；正在运行时拒绝覆盖。
 set -euo pipefail
 PANEL=${0:A:h}
 ROOT=${PANEL:h}
@@ -16,11 +16,15 @@ TARGET="arm64-apple-macosx14.0"
 OUT="$PANEL/build/$APP_NAME.app"
 IDENTITY=${DIVOOM_SIGN_IDENTITY:-}
 SELFTEST=0
+RELEASE=0
+VERSION=${DIVOOM_VERSION:-2.0}
+ICON_PY=${DIVOOM_PY:-$ROOT/.venv/bin/python}   # 现做图标用的 Python（要有 Pillow）
 
 while (( $# )); do
   case $1 in
     --selftest) SELFTEST=1 ;;
     --sign) shift; IDENTITY=${1:-} ;;
+    --release) RELEASE=1 ;;
     *) print -u2 "不认识的参数：$1"; exit 2 ;;
   esac
   shift
@@ -28,13 +32,17 @@ done
 
 die() { print -u2 "✕ $*"; exit 1; }
 
+if (( RELEASE )); then
+  OUT="$ROOT/dist/$APP_NAME.app"
+fi
+
 # 正在运行的新面板不能被覆盖（按可执行文件查，不管是怎么启动的）
 if [[ -e "$OUT/Contents/MacOS/$EXE" ]] && [[ -n $(lsof -t -- "$OUT/Contents/MacOS/$EXE" 2>/dev/null) ]]; then
   die "$APP_NAME 正在运行，先退出它再编译（避免改写正在运行的程序）"
 fi
 
-mkdir -p "$PANEL/build"
-STAGE=$(mktemp -d "$PANEL/build/.staging.XXXXXX")
+mkdir -p "$PANEL/build" "${OUT:h}"
+STAGE=$(mktemp -d "${OUT:h}/.staging.XXXXXX")
 trap 'rm -rf "$STAGE"' EXIT
 
 # ---- 选 SDK：SDKROOT 优先，否则在本机 MacOSX*.sdk 里找第一个能被当前 swiftc 编过的 ----
@@ -67,10 +75,14 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 swiftc -O -parse-as-library -swift-version 5 \
   -sdk "$SDK" -target "$TARGET" \
   -o "$APP/Contents/MacOS/$EXE" "$PANEL"/studio/*.swift
+if (( RELEASE )); then
+  mkdir -p "$APP/Contents/Resources/app/audiotap"
+  swiftc -O -sdk "$SDK" -target "$TARGET" -o "$APP/Contents/Resources/app/audiotap/audiotap" "$ROOT/audiotap/main.swift"
+fi
 
 # 图标：沿用已生成的 AppIcon.icns，没有才现做
 if [[ ! -f "$PANEL/build/AppIcon.icns" ]]; then
-  "$ROOT/.venv/bin/python" -I "$PANEL/make_icon.py"
+  "$ICON_PY" -I "$PANEL/make_icon.py"
 fi
 cp "$PANEL/build/AppIcon.icns" "$APP/Contents/Resources/"
 
@@ -84,7 +96,7 @@ cat > "$APP/Contents/Info.plist" <<EOF
   <key>CFBundleName</key><string>$APP_NAME</string>
   <key>CFBundleDisplayName</key><string>$APP_NAME</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>2.0</string>
+  <key>CFBundleShortVersionString</key><string>$VERSION</string>
   <key>CFBundleVersion</key><string>$(date +%Y%m%d%H%M)</string>
   <key>LSMinimumSystemVersion</key><string>14.0</string>
   <key>NSHighResolutionCapable</key><true/>
@@ -93,7 +105,11 @@ cat > "$APP/Contents/Info.plist" <<EOF
 </dict></plist>
 EOF
 # 项目目录用 plutil 写入，路径里的特殊字符不会弄坏 plist
-plutil -insert DivoomProjectDir -string "$ROOT" "$APP/Contents/Info.plist"
+if (( RELEASE )); then
+  plutil -insert DivoomBundled -bool true "$APP/Contents/Info.plist"   # 发布版：数据放 Application Support
+else
+  plutil -insert DivoomProjectDir -string "$ROOT" "$APP/Contents/Info.plist"
+fi
 plutil -lint -s "$APP/Contents/Info.plist"
 
 if [[ -n $IDENTITY ]]; then
@@ -110,7 +126,7 @@ if [[ -e $OUT ]]; then
   mv "$OUT" "$STAGE/previous.app"
 fi
 mv "$APP" "$OUT"
-print "已编译：panel/build/$APP_NAME.app"
+print "已编译：${OUT#$ROOT/}"
 
 if (( SELFTEST )); then
   "$OUT/Contents/MacOS/$EXE" --selftest

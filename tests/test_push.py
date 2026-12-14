@@ -185,5 +185,71 @@ class SeqWrapTests(unittest.TestCase):
             self.assertEqual(os.listdir(d), [])
 
 
+class DiscoverTests(unittest.TestCase):
+    """没配地址时自动找音箱：扫描是替身，不碰蓝牙，也不碰真实 divoom.local.json。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.cfg = Path(self.tmp.name, "divoom.local.json")
+        p = mock.patch.object(push, "LOCAL_CONFIG", self.cfg)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def quiet(self, fn, *a, **k):
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            return fn(*a, **k), out.getvalue()
+
+    def test_picks_strongest_light_and_saves(self):
+        self.cfg.write_text(json.dumps({"keep": 1}), encoding="utf-8")
+        found = [("Timebox-Evo-audio", "A", -30), ("Timebox-Evo-light", "B", -80),
+                 ("TIMEBOX-EVO-LIGHT", "C", -50), ("Other", "D", -10), ("Timebox-Evo-light", "E", None)]
+        addr, out = self.quiet(push.discover_address, 1, scan=lambda t: found)
+        self.assertEqual(addr, "C")
+        self.assertEqual(json.loads(self.cfg.read_text(encoding="utf-8")), {"keep": 1, "address": "C"})
+        self.assertIn("信号最强", out)
+        self.assertEqual([p.name for p in self.cfg.parent.iterdir()], ["divoom.local.json"])  # 不留临时文件
+
+    def test_bad_existing_file_is_replaced(self):
+        self.cfg.write_text("[1, 2]", encoding="utf-8")
+        addr, _ = self.quiet(push.discover_address, 1, scan=lambda t: [("Timebox-Evo-light", "B", -60)])
+        self.assertEqual(addr, "B")
+        self.assertEqual(json.loads(self.cfg.read_text(encoding="utf-8")), {"address": "B"})
+
+    def test_nothing_found_or_scan_error(self):
+        addr, _ = self.quiet(push.discover_address, 1, scan=lambda t: [("Timebox-Evo-audio", "A", -30)])
+        self.assertEqual(addr, "")
+        self.assertFalse(self.cfg.exists())
+
+        def boom(t):
+            raise RuntimeError("Bluetooth device is turned off")
+        addr, out = self.quiet(push.discover_address, 1, scan=boom)
+        self.assertEqual(addr, "")
+        self.assertIn("turned off", out)
+
+    def test_require_address_discovers_only_when_asked(self):
+        with mock.patch.object(push, "ADDR", ""), \
+                mock.patch.object(push, "discover_address", return_value="FOUND") as d, \
+                mock.patch.dict(os.environ, {"DIVOOM_DISCOVER": "1"}):
+            self.assertEqual(push.require_address(), "FOUND")
+            self.assertEqual(push.ADDR, "FOUND")
+            self.assertEqual(push.require_address(), "FOUND")
+            d.assert_called_once()
+        env = {k: v for k, v in os.environ.items() if k != "DIVOOM_DISCOVER"}
+        with mock.patch.object(push, "ADDR", ""), \
+                mock.patch.object(push, "discover_address") as d, \
+                mock.patch.dict(os.environ, env, clear=True):
+            with self.assertRaises(SystemExit) as cm:
+                push.require_address()
+            d.assert_not_called()
+        self.assertIn("DIVOOM_ADDRESS", str(cm.exception.code))
+        with mock.patch.object(push, "ADDR", ""), \
+                mock.patch.object(push, "discover_address", return_value="") as d, \
+                mock.patch.dict(os.environ, {"DIVOOM_DISCOVER": "1"}):
+            with self.assertRaises(SystemExit):
+                push.require_address()
+            d.assert_called_once()
+
+
 if __name__ == "__main__":
     unittest.main()

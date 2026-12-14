@@ -138,7 +138,10 @@ enum ConflictScanner {
         if script.hasPrefix("/") { full = script }
         else if let d = cwd() { full = d + "/" + script }
         else { return nil }
-        return canon(full) == root + "/" + name ? name : nil
+        // 发布版里脚本是指向 .app 的软链：解开软链前的路径也算本项目
+        let mine = root + "/" + name
+        return canon(full) == mine || canon((full as NSString).deletingLastPathComponent) + "/" + name == mine
+            ? name : nil
     }
 
     static func canon(_ p: String) -> String {
@@ -263,6 +266,13 @@ final class Runner: ObservableObject {
     }
 
     private func launch(pet: String, latency: String) {
+        if let e = Paths.setupError {
+            phase = .idle
+            notice = Notice(text: e, isError: true)
+            append("✕ " + e)
+            fireWaiters()
+            return
+        }
         let k = BridgeKind.of(pet)
         let dir = Paths.projectDir
         let p = Process()
@@ -273,6 +283,7 @@ final class Runner: ObservableObject {
         p.currentDirectoryURL = URL(fileURLWithPath: dir)
         var env = ProcessInfo.processInfo.environment
         env["DIVOOM_PANEL"] = "1"
+        env["DIVOOM_DISCOVER"] = "1"                  // 没配地址就自动找附近的音箱
         env["PYTHONUNBUFFERED"] = "1"
         env["PYTHONIOENCODING"] = "utf-8"
         p.environment = env

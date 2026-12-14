@@ -8,6 +8,16 @@ enum Entry {
         if CommandLine.arguments.contains("--selftest") {
             exit(SelfTest.run() ? 0 : 1)
         }
+        // 打包脚本自测：按发布版的方式把运行目录铺到指定位置
+        if let i = CommandLine.arguments.firstIndex(of: "--prepare-runtime"), i + 1 < CommandLine.arguments.count {
+            do {
+                try BundledRuntime.prepare(resources: Bundle.main.resourceURL!.path, into: CommandLine.arguments[i + 1])
+                exit(0)
+            } catch {
+                FileHandle.standardError.write(Data("✕ \(error.localizedDescription)\n".utf8))
+                exit(1)
+            }
+        }
         if let i = CommandLine.arguments.firstIndex(of: "--snapshot"), i + 1 < CommandLine.arguments.count {
             exit(SelfTest.snapshot(CommandLine.arguments[i + 1]) ? 0 : 1)
         }
