@@ -145,7 +145,7 @@ def write_json_atomic(path, obj, **kw):
 
 
 def ensure_beat_gif(cfg_dir=None):
-    """节拍图素材 assets/divoom_beat.gif 缺了或校验不过（损坏 / 帧数不对）就重画。返回 True = 可用。"""
+    """节拍图素材 assets/divoom_beat.gif 缺了或校验不过（损坏 / 帧数不对）就重画（用 --use 选过的图案）。返回 True = 可用。"""
     cfg_dir = CFG_DIR if cfg_dir is None else cfg_dir
     try:
         from tools import beat_gif
@@ -157,7 +157,7 @@ def ensure_beat_gif(cfg_dir=None):
             except Exception as e:  # noqa: BLE001  Pillow 读坏图会抛各种异常
                 say(f"节拍图素材校验不过，重新生成：{type(e).__name__}: {e}")
         os.makedirs(os.path.dirname(gif), exist_ok=True)
-        beat_gif.save_gif(gif)
+        beat_gif.save_gif(gif, beat_gif.chosen_style(cfg_dir))    # 按 tools/beat_gif.py --use 记下的图案重画
         return True
     except Exception as e:  # noqa: BLE001
         say(f"节拍图素材没准备好（节拍图会用 LedFx 自带图）：{type(e).__name__}: {e}")
